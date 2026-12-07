@@ -77,12 +77,16 @@ Gumbel 搜索为每条路径从当前行动者观测独立采样，按实际行�
 
 ```powershell
 python -m pip install -e '.[test,train]'
-python -m pip install ./rust
+python -m pip install --upgrade ./rust
 python -m pytest -q
 cargo test --manifest-path rust/Cargo.toml
 ```
 
-`train.gumbel_az` 和 `eval.quick_eval` 默认使用 `--backend auto`。安装扩展时启用 Rust，缺少扩展时使用 Python。`--backend rust` 要求安装扩展，`--backend python` 可以固定使用参考实现。Rust 推进微步和搜索树，依观测进行决定化，通过 Rayon 批量编码，返回连续 NumPy 张量给 PyTorch。CUDA BF16 搜索在每个冻结权重周期复用叶节点前向的 CUDA Graph。搜索保留每局独立的随机流和逐波回传顺序。
+`train.gumbel_az` 和 `eval.quick_eval` 默认使用 `--backend auto`。扩展的 API 版本匹配时启用 Rust，缺少扩展或版本较旧时使用 Python。`--backend rust` 要求安装匹配版本，`--backend python` 固定使用参考实现。Rust 推进微步和搜索树，依观测进行决定化，通过 Rayon 批量编码，返回连续 NumPy 张量给 PyTorch。自博弈在 Greedy 或证胜求解需要时才解包 Python 观测。
+
+冻结权重期间，样本独立的 CUDA BF16 eval 模型复用根和叶的 CUDA Graph 及固定页缓冲。BatchNorm 等模型使用 eager 推理。启用 `--double-buffer` 时，单个 GPU 调用方通过独立的 A/B 缓冲运行推理，Rust 在传输和前向期间准备另一组搜索。每局保留独立随机流、逐波回传和回放顺序。`--rust-threads` 配置 Rayon 工作线程，`--num-workers` 控制自博弈并发。`--profile` 在自博弈日志记录准备、编码、传输、前向和 Python 接口的阶段耗时，CPU 工作线程时间与墙钟时间采用不同字段。
+
+常规 CUDA 自博弈默认单缓冲、16 局并发和 8 个 Rayon 线程，沿用每波 16 局的训练节奏。需要加大采集批次时，可同时提高 `--games-per-wave` 和 `--num-workers`。
 
 ```powershell
 python -m train.gumbel_az --backend rust --device cuda --amp --checkpoint results/run/best.pt --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts --output-dir results/az

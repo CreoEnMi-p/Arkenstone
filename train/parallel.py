@@ -1,6 +1,7 @@
 """Spawned environment workers with central batched network inference."""
 
 from dataclasses import dataclass
+from functools import cached_property
 from multiprocessing import get_context
 from multiprocessing.connection import Connection
 from traceback import format_exc
@@ -11,6 +12,7 @@ import torch
 
 from agents import GreedyAgent
 from engine import ActorObservation, Catalog, LegalMask, WorldState
+from engine.native import NativeBackend
 from eval.quick_eval import MAX_STEPS_PER_GAME
 from nn.encoding import encode_observation
 
@@ -35,9 +37,22 @@ class Request:
     timing: Timing
     tokens: np.ndarray
     legal: np.ndarray
-    observation: ActorObservation | None
+    source_observation: ActorObservation | None
     mask: LegalMask
     native_position: object | None = None
+    backend: NativeBackend | None = None
+
+    @cached_property
+    def observation(self) -> ActorObservation | None:
+        if self.backend is None:
+            return self.source_observation
+        return self.backend.unpack(self.native_position)
+
+    @property
+    def target_points(self) -> int:
+        if self.native_position is not None:
+            return self.native_position.target_points
+        return self.source_observation.rules.target_points
 
 
 @dataclass(frozen=True)
@@ -219,23 +234,24 @@ class NativeGames:
                 while world.winners is None:
                     seat = world.active_player
                     position = world.position()
-                    obs, mask = self.backend.unpack(position), world.legal_mask()
+                    mask = world.legal_mask()
                     role = "learner" if seat == spec.learner_seat else spec.opponent
                     if role != "greedy":
-                        ready.append((game, seat, role, position, obs, mask))
+                        ready.append((game, seat, role, position, mask))
                         continuing.append(game)
                         break
-                    game.step(greedy.select_action(obs, mask))
+                    game.step(greedy.select_action(self.backend.unpack(position), mask))
                 else:
                     finished.append(GameResult(spec.index, game.trace.result(), game.steps))
                     next_spec = next(waiting, None)
                     if next_spec is not None:
                         continuing.append(slot(next_spec))
             if ready:
-                tokens, masks = self.backend.encode([entry[3] for entry in ready], [entry[5] for entry in ready],
+                tokens, masks = self.backend.encode([entry[3] for entry in ready], [entry[4] for entry in ready],
                                                     self.physics)
-                requests = [Request(game.spec, seat, role, game.trace.timing(), tokens[row], masks[row], obs,
-                                    mask, position) for row, (game, seat, role, position, obs, mask) in enumerate(ready)]
+                requests = [Request(game.spec, seat, role, game.trace.timing(), tokens[row], masks[row], None,
+                                    mask, position, self.backend)
+                            for row, (game, seat, role, position, mask) in enumerate(ready)]
                 for (game, *_), action in zip(ready, choose(requests), strict=True):
                     game.step(action)
             active = continuing

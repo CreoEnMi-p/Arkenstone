@@ -30,7 +30,7 @@ def quick_eval(
     catalog: Catalog, games: int = 200, seed: int = 42, *,
     contender: AgentFactory = lambda seed: GreedyAgent(), opponent: AgentFactory = RandomAgent,
     names: tuple[str, str] = ("greedy", "random"),
-    backend=None, parallel_games: int = 1,
+    backend=None, parallel_games: int = 1, double_buffer: bool = False,
 ) -> dict:
     if games < 2 or games % 2:
         raise ValueError("paired evaluation needs a positive even number of games")
@@ -80,7 +80,7 @@ def quick_eval(
                 policy, obs, mask, _ = cases[0]
                 actions = [policy.select_action(obs, mask)]
             else:
-                actions = choose_batch(cases, backend, search_batches, evaluators)
+                actions = choose_batch(cases, backend, search_batches, evaluators, double_buffer=double_buffer)
             selected = perf_counter_ns()
             # The runner receives the wave's actions together, including when
             # only some of its policies trigger a search.
@@ -224,6 +224,7 @@ def main() -> None:
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--parallel-games", type=int, default=1)
+    parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--amp", action="store_true", help="Use CUDA BF16 autocast")
     parser.add_argument("--hybrid-mode", choices=("system1", "endgame", "gated", "always"), default="gated")
     parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
@@ -250,6 +251,8 @@ def main() -> None:
         parser.error("--threads must be positive")
     if args.parallel_games < 1:
         parser.error("--parallel-games must be positive")
+    if args.rust_threads is not None and args.rust_threads < 1:
+        parser.error("--rust-threads must be positive")
     if args.amp:
         import torch
 
@@ -260,14 +263,14 @@ def main() -> None:
         native = load_native(args.backend)
     except RuntimeError as error:
         parser.error(str(error))
-    backend = None if native is None else NativeBackend(native, catalog)
+    backend = None if native is None else NativeBackend(native, catalog, args.rust_threads)
     contender = _policy_factory(args.agent_a, args.checkpoint_a, args, parser)
     opponent = _policy_factory(args.agent_b, args.checkpoint_b, args, parser)
     names = (args.agent_a, args.agent_b)
     if names[0] == names[1]:
         names = (f"{names[0]}_a", f"{names[1]}_b")
     report = quick_eval(catalog, args.games, args.seed, contender=contender, opponent=opponent, names=names,
-                        backend=backend, parallel_games=args.parallel_games)
+                        backend=backend, parallel_games=args.parallel_games, double_buffer=args.double_buffer)
     report["catalog"] = source
     report["backend"] = "rust" if backend is not None else "python"
     report["parallel_games"] = args.parallel_games

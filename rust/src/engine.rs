@@ -1,4 +1,5 @@
 use crate::random::Random;
+use smallvec::{smallvec, SmallVec};
 use std::sync::{Arc, LazyLock};
 
 pub const COLORS: usize = 5;
@@ -25,6 +26,8 @@ pub const ACTIONS: usize = CONFIRM_PAYMENT + 1;
 pub type Gems = [i64; COLORS + 1];
 pub type Colors = [i64; COLORS];
 pub type Mask = u128;
+// Keep the largest standard tier inline. SmallVec spills for larger custom tiers.
+type Deck = SmallVec<[usize; 40]>;
 pub fn bit(action: usize) -> Mask {
     1_u128 << action
 }
@@ -156,9 +159,9 @@ pub struct Reserve {
 pub struct Player {
     pub tokens: Gems,
     pub bonuses: Colors,
-    pub purchased: Vec<usize>,
-    pub reserves: Vec<Reserve>,
-    pub nobles: Vec<usize>,
+    pub purchased: SmallVec<[usize; 8]>,
+    pub reserves: SmallVec<[Reserve; RESERVE_LIMIT]>,
+    pub nobles: SmallVec<[usize; MAX_NOBLES]>,
     pub score: i64,
 }
 
@@ -175,8 +178,8 @@ pub struct Position {
     pub target: i64,
     pub bank: Gems,
     pub market: [Option<usize>; MARKET],
-    pub nobles: Vec<Option<usize>>,
-    pub players: Vec<Player>,
+    pub nobles: SmallVec<[Option<usize>; MAX_NOBLES]>,
+    pub players: SmallVec<[Player; 2]>,
     pub first: usize,
     pub active: usize,
     pub turn: usize,
@@ -198,7 +201,7 @@ pub struct Observation {
 pub struct World {
     pub catalog: Arc<Catalog>,
     pub position: Position,
-    pub decks: [Vec<usize>; 3],
+    pub decks: [Deck; 3],
 }
 
 pub fn payment(card: &Card, bonuses: &Colors, tokens: &Gems) -> Gems {
@@ -265,7 +268,8 @@ impl World {
         if !(2..=4).contains(&count) || target < 1 || first >= count {
             return Err("invalid table rules or starting seat");
         }
-        let mut decks = catalog.levels.clone();
+        let mut decks: [Deck; 3] =
+            std::array::from_fn(|level| Deck::from_slice(&catalog.levels[level]));
         let mut market = [None; MARKET];
         for (deck, slots) in decks
             .iter_mut()
@@ -288,7 +292,7 @@ impl World {
             bank,
             market,
             nobles,
-            players: vec![Player::default(); count],
+            players: smallvec![Player::default(); count],
             first,
             active: first,
             turn: 0,
@@ -325,7 +329,7 @@ impl World {
 
     pub fn sample(obs: &Observation, rng: &mut Random) -> Result<Self, &'static str> {
         let mut position = obs.position.clone();
-        let mut known = vec![false; obs.catalog.cards.len()];
+        let mut known: SmallVec<[bool; 128]> = smallvec![false; obs.catalog.cards.len()];
         for card in position.market.iter().flatten() {
             known[*card] = true;
         }
@@ -340,7 +344,7 @@ impl World {
             }
         }
         let mut decks = std::array::from_fn(|index| {
-            let mut deck: Vec<_> = obs.catalog.levels[index]
+            let mut deck: Deck = obs.catalog.levels[index]
                 .iter()
                 .copied()
                 .filter(|id| !known[*id])
@@ -359,7 +363,7 @@ impl World {
                 }
             }
         }
-        if decks.iter().map(Vec::len).ne(obs.deck_sizes) {
+        if decks.iter().map(|deck| deck.len()).ne(obs.deck_sizes) {
             return Err("observation and catalog disagree on unseen cards");
         }
         Ok(Self {
