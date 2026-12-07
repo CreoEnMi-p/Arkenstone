@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from random import Random
 
 from engine import ACTION_COUNT, ActorObservation, LegalMask
-from search.endgame import solve_endgame
+from search.endgame import private_finish_cards, solve_endgame
 from search.gate import GateConfig, near_endgame, trigger_reasons
 from search.gumbel import SearchConfig, gumbel_search
 
@@ -51,7 +51,9 @@ class HybridAgent:
         self.telemetry["decisions"] += 1
         if self.mode == "system1" or mask.bits.bit_count() == 1:
             return HybridDecision(policy.action, policy.probabilities, policy.value)
-        attempted = self.endgame_enabled and near_endgame(obs, policy, self.gate)
+        # A reserved finish must remain eligible for proof after a micro-step
+        # or an opponent turn even if the learned horizon probability drops.
+        attempted = self.endgame_enabled and (near_endgame(obs, policy, self.gate) or bool(private_finish_cards(obs)))
         if attempted:
             self.telemetry["endgame"] += 1
             tactic = solve_endgame(obs, mask)

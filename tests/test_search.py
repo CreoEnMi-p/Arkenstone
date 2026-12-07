@@ -7,7 +7,7 @@ torch = pytest.importorskip("torch")
 
 from agents.hybrid import HybridAgent
 from agents.neural import NeuralAgent, NeuralDecision
-from engine import ACTION_COUNT, Action, Card, Catalog, Noble, WorldState
+from engine import ACTION_COUNT, Action, Card, Catalog, Noble, Phase, WorldState
 from engine.actions import TAKE_SETS
 from engine.state import ReservedCard
 from nn.models import ModelConfig, build_model
@@ -125,6 +125,38 @@ def test_last_seat_can_prepare_a_guaranteed_private_purchase():
     world.step(tactic.action)
     world.step(next(world.legal_mask().actions()))
     assert world.legal_mask()[Action.BUY_RESERVED]
+
+
+def test_hybrid_preserves_a_two_turn_win_through_discards_and_the_next_turn():
+    card = _card(1, 4, (1, 0, 0, 0, 0))
+    world = _position([card], (11, 10), first=1)
+    world.market[0] = None
+    player = world.players[0]
+    player.reserves.append(ReservedCard(card, True))
+    player.tokens[:] = [0, 4, 4, 2, 0, 0]
+    world.bank[:] = [stock - held for stock, held in zip(world.bank, player.tokens)]
+
+    class AvoidTheWinningGem:
+        def decide(self, obs, mask):
+            action = Action.DISCARD if mask[Action.DISCARD] else next(mask.actions())
+            horizon = (0.99,) * 5 if obs.turn == 0 and obs.phase is Phase.MAIN_ACTION else (0.0,) * 5
+            return NeuralDecision(action, tuple(float(i == action) for i in range(ACTION_COUNT)),
+                                  0.0, 0.0, (horizon, (0.0,) * 5), 0.0)
+
+    hybrid = HybridAgent(AvoidTheWinningGem(), mode="endgame", gate=GateConfig(threat_score=20))
+    first = hybrid.decide(world.get_observation(0), world.legal_mask())
+    assert first.endgame == "forced_two_turns" and first.value == 1.0
+    world.step(first.action)
+    assert world.phase is Phase.DISCARD_GEMS and world.legal_mask()[Action.DISCARD]
+    while world.phase is Phase.DISCARD_GEMS:
+        world.step(hybrid.select_action(world.get_observation(0), world.legal_mask()))
+    assert player.tokens[0] > 0
+
+    world.step(next(world.legal_mask().actions()))
+    purchase = hybrid.decide(world.get_observation(0), world.legal_mask())
+    assert purchase.action == Action.BUY_RESERVED and purchase.endgame == "forced_win"
+    world.step(purchase.action)
+    assert world.winners == (0,)
 
 
 def test_hybrid_is_unchanged_by_real_hidden_assignments(catalog):

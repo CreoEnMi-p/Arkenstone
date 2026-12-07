@@ -37,7 +37,8 @@ def _collect(catalog, model, args):
     def choose(requests: list[Request]) -> list[int]:
         tokens, masks = batch_inputs(requests)
         scorer = teachers[(requests[0].spec.index, requests[0].seat)].neural
-        prediction = Prediction(*(value.cpu() for value in scorer.predict_batch(tokens, masks)))
+        # Each teacher samples with a generator on the model's device.
+        prediction = scorer.predict_batch(tokens, masks)
         metrics.update(root_batches=1, root_rows=len(requests))
         actions = []
         for row, request in enumerate(requests):

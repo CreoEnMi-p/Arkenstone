@@ -63,7 +63,7 @@ python -m train.distill --checkpoint results/mid-ea/best.pt --num-workers 4 --si
 python -m eval.quick_eval --agent-a hybrid --checkpoint-a results/mid-ea/best.pt --agent-b greedy --hybrid-mode gated --simulations 16 --games 8 --output results/hybrid-eval.json
 ```
 
-混合代理的消融模式为 `system1`、`endgame`、`gated` 和 `always`。用 `--no-endgame` 单独关闭残局判定，`--gate-*` 参数配置触发阈值。先手算杀会检查对方最后一回合的合法得分上界，覆盖所有可能的市场补牌与暗留身份。预留和取宝石拦截考虑可见得分威胁与当前资源，取宝石只影响需要先拿筹码再购买的路线。Gumbel 搜索从当前玩家观测独立采样每条路径，逐轮淘汰根动作，每层批量评估模拟的下一步或叶节点。
+混合代理的消融模式为 `system1`、`endgame`、`gated` 和 `always`。用 `--no-endgame` 单独关闭残局判定，`--gate-*` 参数配置触发阈值。先手算杀会检查对方最后一回合的合法得分上界，覆盖所有可能的市场补牌与暗留身份。后手准备通过保留牌在下一回合获胜时，弃置和贵族选择会重新验证剩余走法。预留和取宝石拦截考虑可见得分威胁与当前资源，取宝石只影响需要先拿筹码再购买的路线。Gumbel 搜索从当前玩家观测独立采样每条路径，逐轮淘汰根动作，每层批量评估模拟的下一步或叶节点。
 
 评测报告记录两方的单步平均和 P95 决策耗时。对混合代理，`system2_trigger_rate` 统计执行残局判定或 Gumbel 搜索的微步比例，`endgame_trigger_rate`、`endgame_override_rate` 和 `gumbel_trigger_rate` 分别记录残局判定、残局改着和实际搜索。`game_telemetry` 保留逐局计数。
 

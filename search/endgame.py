@@ -104,6 +104,14 @@ def _imminent(obs: ActorObservation, reply: tuple[int, int]) -> bool:
     return reply[0] >= obs.rules.target_points and reply > _key(obs.players[obs.viewer])
 
 
+def private_finish_cards(obs: ActorObservation) -> tuple[Card, ...]:
+    if obs.viewer == obs.first_player:
+        return ()
+    player = obs.players[obs.viewer]
+    return tuple(reserve.card for reserve in player.reserves if reserve.card is not None
+                 and player.score + reserve.card.points >= obs.rules.target_points)
+
+
 def solve_endgame(obs: ActorObservation, mask: LegalMask) -> Tactic | None:
     """Prove a current-turn win, or block a visible score threat if a reply exists.
 
@@ -132,11 +140,12 @@ def solve_endgame(obs: ActorObservation, mask: LegalMask) -> Tactic | None:
                 if _key(me) > reply:
                     return Tactic(action, "forced_win")
 
-    private_finishes = tuple(reserve.card for reserve in player.reserves if reserve.card is not None
-                             and player.score + reserve.card.points >= target)
-    if obs.phase is Phase.MAIN_ACTION and actor != obs.first_player and private_finishes:
+    private_finishes = private_finish_cards(obs)
+    if private_finishes and obs.phase in (Phase.MAIN_ACTION, Phase.DISCARD_GEMS, Phase.CHOOSE_NOBLE):
         for action in actions:
-            if action >= Action.BUY_MARKET:
+            # At the start of the turn only resource collection can prepare
+            # the purchase. In later micro-steps prove the remaining suffix.
+            if obs.phase is Phase.MAIN_ACTION and action >= Action.BUY_MARKET:
                 continue
             for after in _project(world, action):
                 me = after.players[actor]

@@ -6,11 +6,12 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from nn.checkpoints import load_checkpoint
+from nn.checkpoints import load_checkpoint, save_checkpoint
 from nn.models import ModelConfig, build_model
 from nn.encoding import encode_observation
 from engine import WorldState
 from train.data import Example, Frame, Timing
+from train.distill import main as distill_main
 from train.ppo import RolloutStep, _update
 from train.system2_smoke import main
 
@@ -28,6 +29,24 @@ def test_cpu_parallel_ppo_distill_and_hybrid_eval(tmp_path):
     report = json.loads((tmp_path / "hybrid-eval.json").read_text())
     assert report["games"] == 2 and report["system2_trigger_rate"] > 0
     assert report["p95_step_ms"] > 0 and report["game_telemetry"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+def test_cuda_distillation_samples_and_updates_weights(tmp_path):
+    torch.manual_seed(11)
+    teacher = build_model(ModelConfig(use_domain_physics=False, d_model=16, n_layers=1))
+    checkpoint = tmp_path / "teacher.pt"
+    save_checkpoint(checkpoint, teacher, seed=11, training={"stage": "fixture"})
+    options = ["--smoke", "--device", "cuda", "--checkpoint", str(checkpoint), "--output-dir", str(tmp_path),
+               "--num-workers", "2"]
+    if torch.cuda.is_bf16_supported():
+        options.append("--amp")
+    distill_main(options)
+    log = json.loads((tmp_path / "distill.json").read_text())
+    assert log["collection"]["mean_root_batch_size"] > 1 and log["collection"]["gumbel"] > 0
+    assert isfinite(log["epochs"][0]["loss"])
+    student, _ = load_checkpoint(tmp_path / "distilled.pt")
+    assert any(not torch.equal(weight, student.state_dict()[key]) for key, weight in teacher.state_dict().items())
 
 
 def test_warmup_freezes_policy_and_kl_stops_before_an_optimizer_step(catalog):
