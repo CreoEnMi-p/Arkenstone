@@ -1,6 +1,7 @@
 """Minimum turns to acquire one resource-priced item in a static market."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import product
 
 
@@ -44,6 +45,21 @@ def minimum_purchase_turns(
     shortfall = sum(needed) - wild
     if shortfall <= 0:
         return 1
+    threshold = rules.double_min_stock
+    # Extra stock can affect a double even when it exceeds the remaining cost.
+    # Above the threshold for the last useful double, it has no effect on the answer.
+    relevant_stock = tuple(
+        min(stock, max(gap, threshold + 2 * (gap // 2 - 1))) if threshold and gap >= 2 else min(stock, gap)
+        for gap, stock in zip(needed, bank)
+    )
+    return _collection_turns(needed, relevant_stock, shortfall, min(wild_collection_turns, shortfall), rules)
+
+
+@lru_cache(maxsize=16_384)
+def _collection_turns(
+    needed: tuple[int, ...], bank: tuple[int, ...], shortfall: int,
+    wild_collection_turns: int, rules: CollectionRules,
+) -> int | None:
     if sum(min(gap, stock) for gap, stock in zip(needed, bank)) + wild_collection_turns < shortfall:
         return None
 

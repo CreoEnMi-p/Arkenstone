@@ -1,6 +1,7 @@
 """Observation-only tokens and two-card progress plans."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from math import ceil
 from typing import Callable
 
@@ -105,7 +106,7 @@ Candidate = tuple[Card, int | None, bool]
 
 
 def _second_leg(
-    card: Card, bonuses: tuple[int, ...], held: tuple[int, ...], bank: tuple[int, ...], reserve_budget: int,
+    costs: tuple[int, ...], bonuses: tuple[int, ...], held: tuple[int, ...], bank: tuple[int, ...], reserve_budget: int,
 ) -> int | None:
     """Fast second-leg proxy using optimistic collection limits."""
     cost = 0
@@ -113,7 +114,7 @@ def _second_leg(
     stock_gap = 0
     slowest_color = 0
     wild = held[GOLD]
-    for price, bonus, have, stock in zip(card.cost, bonuses, held, bank):
+    for price, bonus, have, stock in zip(costs, bonuses, held, bank):
         price -= bonus
         if price <= 0:
             continue
@@ -134,11 +135,21 @@ def _second_leg(
                    slowest_color, stock_gap - wild)
 
 
+@lru_cache(maxsize=4_096)
+def _second_leg_times(
+    costs: tuple[tuple[int, ...], ...], bonuses: tuple[int, ...], held: tuple[int, ...],
+    bank: tuple[int, ...], reserve_budget: int,
+) -> tuple[int | None, ...]:
+    # Different first cards can produce identical resources and a shared color bonus.
+    return tuple(_second_leg(cost, bonuses, held, bank, reserve_budget) for cost in costs)
+
+
 def two_card_plans(obs: ActorObservation, player_id: int, candidates: tuple[Candidate, ...]) -> tuple[Plan, ...]:
     """Re-plan the second leg after the first purchase spends tokens and grants a bonus."""
     player = obs.players[player_id]
     nobles = tuple(sorted((n for n in obs.nobles if n is not None), key=lambda n: (-n.points, n.id)))
     sources = sum(card is not None for card in obs.market) + sum(obs.deck_sizes)
+    costs = tuple(card.cost for card, _, _ in candidates)
     plans = []
     bonuses_by_color = {}
     for first, turns, first_on_market in candidates:
@@ -161,12 +172,9 @@ def two_card_plans(obs: ActorObservation, player_id: int, candidates: tuple[Cand
         bank = tuple(stock + pay for stock, pay in zip(obs.bank, spent))
         reserve_slots = len(player.reserves) - (not first_on_market)
         remaining_sources = sources - first_on_market
-        for second, _, _ in candidates:
-            if first.id == second.id:
-                continue
-            budget = min(bank[GOLD], RESERVE_LIMIT - reserve_slots, remaining_sources)
-            second_turns = _second_leg(second, bonuses, held, bank, budget)
-            if second_turns is None:
+        budget = min(bank[GOLD], RESERVE_LIMIT - reserve_slots, remaining_sources)
+        for (second, _, _), second_turns in zip(candidates, _second_leg_times(costs, bonuses, held, bank, budget)):
+            if first.id == second.id or second_turns is None:
                 continue
             if second.color not in next_noble_points:
                 next_noble = _best_noble(other_nobles, _with_bonus(bonuses, second))

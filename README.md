@@ -12,7 +12,7 @@ python -m pytest -q
 python -m eval.quick_eval --games 200 --seed 42 --feature-samples 300 --output results/quick-eval.json
 ```
 
-每对对局复用市场种子和 RandomAgent 种子，交换 GreedyAgent 的座次。JSON 报告包含胜负、先后手战绩、平均得分、平均行动回合数、引擎微步吞吐、策略延迟和可选特征延迟。单局超过诊断上限会报告种子和座次并退出。耗时随机器变化，固定种子可复现棋局结果。
+每对对局复用市场种子和策略种子，并交换双方座次。默认评测 Greedy 对 Random。JSON 报告包含胜负、先后手战绩、平均得分、平均行动回合数、引擎微步吞吐、策略延迟和可选特征延迟。单局超过诊断上限会报告种子和座次并退出。耗时随机器变化，固定种子和设备可复现棋局结果。
 
 ## 外部卡表
 
@@ -30,6 +30,29 @@ python -m eval.quick_eval --cards local-data/cards.json --nobles local-data/nobl
 - `extract_features(obs)` 输出卡、贵族、玩家和银行实体。实体保留动作槽位索引，集合顺序可置换。单卡回合数在主行动快照上精确计算，包含取筹码、通过留牌获取黄金、还筹码和最后一次购牌。计算固定其他玩家和目标卡，也固定已有折扣。微步期间使用当时已生效的筹码和折扣。`None` 表示在该模型中不可达，或该玩家看不到、买不到这张卡。
 - 双时钟同时包含到目标分数的乐观下界和基于一至两张卡路线的进度估计。两卡路线结算第一张的支付和折扣后，用放宽的第二步筹码约束估计所需回合，并计入贵族协同。阻断值由移除包含该市场卡的路线后重新选出替代路线得到。无可用路线时返回 `None`。可通过 `extract_features(obs, planner=...)` 替换路线生成器。
 - Agent 统一实现 `select_action(obs, legal_mask) -> int`。本地 78 个动作 ID 定义在 `engine/actions.py`。未来 JSON-over-STDIN/STDOUT 适配器可从裁判消息生成本地观测，将 `TAKE` 或 `RESERVE` 及后续归还、购牌及黄金支付、贵族选择微步合并为裁判的整回合回复。裁判协议转换由后续对接任务实现。
+
+## 两人局神经策略训练
+
+```powershell
+python -m pip install -e '.[test,train]'
+python -m train.smoke --arch entity_attention --output-dir results/entity-smoke
+python -m train.smoke --arch mlp --output-dir results/mlp-smoke
+python -m train.benchmark --device cpu --output-dir results/model-bench
+```
+
+烟雾验证在 CPU 上运行 BC → PPO → 配对对战，输出 `bc.pt`、`best.pt`、`last.pt` 及 JSON 日志。`train.benchmark` 对同一组观测比较两层资源求解缓存的效果并检查输出一致性，也记录默认架构的单样本前向延迟和参数量。
+
+```powershell
+python -m train.bc --arch entity_attention --output-dir results/run
+python -m train.ppo --checkpoint results/run/bc.pt --output-dir results/run
+python -m eval.quick_eval --agent-a entity_attention --checkpoint-a results/run/best.pt --agent-b greedy --temperature 1 --games 20 --output results/run/eval.json
+```
+
+BC 由带探索噪声的 Greedy 行走，由干净 Greedy 标注，按整局划分训练集和验证集。PPO 轮换训练座次，对手从当前策略镜像、历史快照和 Greedy 中采样，评测曲线记录对 Greedy 和历史快照的结果。训练内评测沿用温度 `1` 的策略分布。`NeuralAgent.decide()` 可返回动作概率、熵、价值、双方期限概率及终局分差估计。
+
+期限以双方各自完成的玩家回合计算，支付、弃置和贵族选择沿用当前回合。已观察到首次达标时，五个期限的标签均已知。玩家在终局时仍未达标，超出其已观察回合的期限标为截尾，从 BCE 损失中屏蔽。
+
+用 `--no-domain-physics` 关闭实体数学特征。PPO 可用 `--from-scratch --arch mlp` 或 `--from-scratch --arch entity_attention` 跳过 BC。`--device cuda --amp` 启用支持 BF16 的 CUDA 环境。所有训练和评测入口都接受 `--cards` 和 `--nobles`。
 
 ## 参考资料
 
