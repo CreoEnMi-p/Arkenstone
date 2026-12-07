@@ -2,7 +2,7 @@
 
 from collections import Counter
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import exp, isfinite, log
 from random import Random
 
@@ -79,7 +79,6 @@ class _Edge:
     visits: int = 0
     total: float = 0.0
     pending: int = 0
-    children: dict[ActorObservation, "_Node"] = field(default_factory=dict)
 
     def q(self, fallback: float) -> float:
         return self.total / self.visits if self.visits else fallback
@@ -123,6 +122,29 @@ class _Node:
 
 
 @dataclass(slots=True)
+class _PublicHistory:
+    branches: dict[tuple[int, ActorObservation], "_PublicHistory"] = field(default_factory=dict)
+    nodes: dict[ActorObservation, _Node] = field(default_factory=dict)
+
+    def advance(self, action: int, observation: ActorObservation) -> "_PublicHistory":
+        # Record the public move and outcome. The observation already redacts
+        # other players' hidden reserves, so mask the current viewer's as well.
+        viewer = observation.viewer
+        player = observation.players[viewer]
+        if any(reserve.hidden for reserve in player.reserves):
+            players = list(observation.players)
+            players[viewer] = replace(player, reserves=tuple(
+                replace(reserve, card=None) if reserve.hidden else reserve for reserve in player.reserves
+            ))
+            observation = replace(observation, players=tuple(players))
+        key = action, observation
+        branch = self.branches.get(key)
+        if branch is None:
+            branch = self.branches[key] = _PublicHistory()
+        return branch
+
+
+@dataclass(slots=True)
 class _Path:
     edges: list[tuple[int, _Edge]]
     actor: int
@@ -144,6 +166,7 @@ class _Root:
     edges: dict[int, _Edge] = field(init=False)
     prior: dict[int, float] = field(init=False)
     perturbed: dict[int, float] = field(init=False)
+    history: _PublicHistory = field(default_factory=_PublicHistory, init=False)
     winner: int | None = None
     depth_sum: int = 0
     max_depth: int = 0
@@ -190,6 +213,7 @@ class _Root:
         request = self.request
         obs, config = request.observation, request.config
         world = WorldState.sample(obs, request.rng)
+        history = self.history
         edges = []
         edge = self.edges[action]
         while True:
@@ -203,9 +227,12 @@ class _Root:
                 break
             actor = world.active_player
             observation = world.get_observation(actor)
-            child = edge.children.get(observation)
+            history = history.advance(action, observation)
+            # At this public history, share stats exactly when the actor's
+            # own observations agree, regardless of the preceding actor's hand.
+            child = history.nodes.get(observation)
             if child is None:
-                child = edge.children[observation] = _Node()
+                child = history.nodes[observation] = _Node()
                 frontier[child] = (observation, world.legal_mask())
             if (not child.edges or depth == config.depth or
                     world.turn - obs.turn == config.turn_depth):

@@ -245,7 +245,8 @@ def test_tree_expands_different_opponent_replies_and_backs_up_actor_values(monke
 
     def capture(root):
         nonlocal opponent_edges
-        opponent_edges = next(iter(root.edges[root_action].children.values())).edges
+        first_reply = next(iter(root.history.branches.values()))
+        opponent_edges = next(iter(first_reply.nodes.values())).edges
         return finish(root)
 
     class ReplyPolicy:
@@ -280,6 +281,69 @@ def test_value_backup_follows_the_actor_across_microsteps():
     mcts._Path([(0, take), (0, discard), (1, reply)], actor=0, leaf=None, terminal=1.0).backup()
     assert [edge.q(0.0) for edge in (take, discard, reply)] == [1.0, 1.0, -1.0]
     assert all(edge.visits == 1 and edge.pending == 0 for edge in (take, discard, reply))
+
+
+def test_information_set_shares_stats_after_an_unseen_card_changes(monkeypatch):
+    cheap, expensive = _card(1, 0), _card(2, 0, (4,) * 5)
+    game = WorldState.new(Catalog((cheap, expensive), ()), seed=0)
+    game.market[:] = [None] * len(game.market)
+    game.players[1].reserves.append(ReservedCard(cheap, True))
+    game.players[1].tokens[-1] = 1
+    game.bank[-1] -= 1
+    game.decks[0] = [expensive]
+    alternative = game.clone()
+    alternative.players[1].reserves[0] = ReservedCard(expensive, True)
+    alternative.decks[0] = [cheap]
+    obs = game.get_observation(0)
+    assert alternative.get_observation(0) == obs
+
+    root_action = Action.TAKE_DOUBLE
+    opponent_reply = Action.TAKE_DOUBLE + 1
+    continuation = Action.TAKE_DOUBLE + 2
+    after_reply = []
+    for world in (game, alternative):
+        position = world.clone()
+        position.step(root_action)
+        position.step(opponent_reply)
+        after_reply.append(position.get_observation(0))
+    assert after_reply[0] == after_reply[1]
+
+    paths = []
+    samples = iter((game, alternative) * 3)
+    simulate = mcts._Root.simulate
+
+    def sample(_obs, _rng):
+        return next(samples).clone()
+
+    def trace(root, action, frontier):
+        path = simulate(root, action, frontier)
+        paths.append(path)
+        return path
+
+    class FixedReplies:
+        def predict_observations(self, leaves):
+            logits = torch.full((len(leaves), ACTION_COUNT), -torch.inf)
+            for row, (observation, mask) in enumerate(leaves):
+                preferred = continuation if observation.viewer == 0 else opponent_reply
+                logits[row, preferred if mask[preferred] else next(mask.actions())] = 0
+            return Prediction(logits, torch.full((len(leaves),), 0.5), torch.empty(0), torch.empty(0))
+
+    monkeypatch.setattr(WorldState, "sample", sample)
+    monkeypatch.setattr(mcts._Root, "simulate", trace)
+    result = gumbel_search(obs, LegalMask(1 << root_action), _root_policy([root_action], [1.0]),
+                           FixedReplies(), Random(7), SearchConfig(simulations=6, c_scale=0))
+
+    cheap_node, expensive_node = paths[0].leaf, paths[1].leaf
+    assert cheap_node is not expensive_node
+    assert Action.BUY_RESERVED in cheap_node.edges and Action.BUY_RESERVED not in expensive_node.edges
+    assert paths[2].edges[1][1] is cheap_node.edges[opponent_reply]
+    assert paths[3].edges[1][1] is expensive_node.edges[opponent_reply]
+    shared_continuation = paths[2].leaf.edges[continuation]
+    assert all(len(path.edges) > 2 and path.edges[2][0] == 0 and path.edges[2][1] is shared_continuation
+               for path in paths[3:])
+    assert shared_continuation.visits == 3 and shared_continuation.pending == 0
+    assert shared_continuation.q(0) == pytest.approx(-1 / 6)
+    assert result.visits[root_action] == 6
 
 
 def test_zero_noise_uses_pure_prior_and_minmax_handles_equal_q(monkeypatch):
