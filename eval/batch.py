@@ -1,23 +1,19 @@
 """Batch paired-game policies sharing network weights and inference settings."""
 
 from collections import defaultdict
-from time import perf_counter_ns
 
 
 def choose_batch(cases, backend, telemetry, evaluators):
     actions = [None] * len(cases)
-    timings = [0] * len(cases)
     groups = defaultdict(list)
     for index, (policy, obs, mask, _) in enumerate(cases):
         neural = getattr(policy, "neural", policy)
         if hasattr(neural, "predict_batch") and mask.bits.bit_count() > 1:
             groups[(neural.model, neural.amp)].append((index, neural))
         else:
-            start = perf_counter_ns()
             actions[index] = policy.select_action(obs, mask)
-            timings[index] = perf_counter_ns() - start
     if not groups:
-        return actions, timings
+        return actions
 
     import torch
 
@@ -27,7 +23,6 @@ def choose_batch(cases, backend, telemetry, evaluators):
     from search.gumbel_native import NativeLeafEvaluator, native_search_batch
 
     for key, group in groups.items():
-        start = perf_counter_ns()
         scorer = group[0][1]
         rows = [cases[index] for index, _ in group]
         if backend is None:
@@ -61,7 +56,4 @@ def choose_batch(cases, backend, telemetry, evaluators):
                                               requests, scorer, telemetry, evaluator=evaluators[key])
             for (index, policy, reasons, _, _), result in zip(pending, results, strict=True):
                 actions[index] = policy.finish_search(result, reasons).action
-        elapsed = perf_counter_ns() - start
-        for index, _ in group:
-            timings[index] = elapsed / len(group)
-    return actions, timings
+    return actions

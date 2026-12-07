@@ -89,7 +89,7 @@ python -m train.gumbel_az --backend rust --device cuda --amp --checkpoint result
 python -m eval.quick_eval --backend rust --parallel-games 4 --device cuda --amp --agent-a hybrid --checkpoint-a results/az/best.pt --agent-b greedy --hybrid-mode always --simulations 128 --games 8 --output results/az-eval.json
 ```
 
-配对评测仍对每个盘面交换座次。`--parallel-games 1` 测单局决策延迟；更大的并发数会让报告的决策耗时按同批位置摊分。自博弈报告区分有效叶节点批次和 GPU 实际推理批次，后者包含 CUDA Graph 的填充行。存在本地标准卡表时，原生对照测试同时使用合成和标准卡表。
+配对评测对每个盘面交换座次，两种后端均默认单局推进。`mean_step_ms`、`p95_step_ms` 和总体 `policy_ms_per_step` 记录从提交决策请求到收到动作的耗时。显式开启并行后，同批位置会等到整批动作一起返回；独立的 `amortized_policy_ms_per_step` 用策略总用时除以位置数，衡量并行吞吐成本。自博弈报告区分有效叶节点批次和 GPU 实际推理批次，后者包含 CUDA Graph 的填充行。存在本地标准卡表时，原生对照测试同时使用合成和标准卡表。
 
 ## Gumbel AlphaZero 自博弈
 

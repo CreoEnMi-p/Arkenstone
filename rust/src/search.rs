@@ -524,7 +524,7 @@ pub fn validate_root_legality(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Card, Catalog, Reserve, BUY_RESERVED, TAKE_DOUBLE};
+    use crate::engine::{Card, Catalog, Reserve, BUY_MARKET, BUY_RESERVED, GOLD, TAKE_DOUBLE};
     use std::sync::Arc;
 
     fn random() -> Random {
@@ -537,6 +537,201 @@ mod tests {
 
     fn settings(sims: usize, scale: f64) -> Config {
         Config::try_from((sims, None, None, 1.0, 0.0, false, None, 50.0, scale)).unwrap()
+    }
+
+    fn finish_wave(root: &mut Root, leaves: &[Leaf], value: f32) {
+        let logits: Vec<_> = leaves
+            .iter()
+            .flat_map(|leaf| {
+                let mut logits = [f32::NEG_INFINITY; ACTIONS];
+                logits[actions(leaf.mask).next().unwrap()] = 0.0;
+                logits
+            })
+            .collect();
+        root.update(leaves, &logits, &vec![value; leaves.len()])
+            .unwrap();
+    }
+
+    fn run(mut root: Root, value: f32) -> SearchResult {
+        while !root.done() {
+            let leaves = root.prepare().unwrap();
+            finish_wave(&mut root, &leaves, value);
+        }
+        root.result().unwrap()
+    }
+
+    fn winning_purchase() -> (World, usize) {
+        let cards = (0..12)
+            .map(|id| Card {
+                id: id as u64,
+                level: id / 4 + 1,
+                color: id % 5,
+                points: 1,
+                cost: if id == 0 { [0; 5] } else { [4; 5] },
+            })
+            .collect();
+        let catalog = Arc::new(Catalog::new(cards, vec![]).unwrap());
+        let mut world = World::new(catalog, 2, 1, 1, &mut random()).unwrap();
+        world.step(TAKE_DOUBLE + 4).unwrap();
+        let winning = BUY_MARKET
+            + world
+                .position
+                .market
+                .iter()
+                .position(|&c| c == Some(0))
+                .unwrap();
+        (world, winning)
+    }
+
+    fn discard_position() -> (World, usize) {
+        let card = Card {
+            id: 1,
+            level: 1,
+            color: 0,
+            points: 1,
+            cost: [0; 5],
+        };
+        let catalog = Arc::new(Catalog::new(vec![card], vec![]).unwrap());
+        let mut world = World::new(catalog, 2, 15, 0, &mut random()).unwrap();
+        world.position.players[0].tokens[..GOLD].fill(2);
+        world.position.bank[..GOLD].fill(2);
+        let action = actions(world.legal_mask()).next().unwrap();
+        (world, action)
+    }
+
+    #[test]
+    fn full_root_coverage_finds_the_low_prior_terminal_win() {
+        let (world, winning) = winning_purchase();
+        let mask = world.legal_mask();
+        let mut policy = [0.0; ACTIONS];
+        for action in actions(mask) {
+            policy[action] = 1.0 / (mask.count_ones() - 1) as f64;
+        }
+        policy[winning] = 1e-10;
+        for simulations in [16, 32, 128, 256, 512, 1024] {
+            let mut config = settings(simulations, 1.0);
+            config.depth = Some(1);
+            let root =
+                Root::new(world.observation(0), mask, &policy, 0.0, random(), config).unwrap();
+            // The sole winning purchase ends the game (+1). Other moves hand
+            // the reply to the opponent, whose scripted leaf value is +1.
+            let (action, _, value, visits, _, _, _) = run(root, 1.0);
+            assert_eq!(visits.iter().sum::<usize>(), simulations);
+            if simulations >= 128 {
+                assert!(actions(mask).all(|action| visits[action] > 0));
+                assert_eq!((action, value), (winning, 1.0));
+            } else {
+                assert_eq!(visits[winning], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn odd_budget_compares_equal_visits_then_spends_the_remainder_on_the_winner() {
+        let (world, light) = winning_purchase();
+        let heavy = TAKE_DOUBLE;
+        let mut policy = [0.0; ACTIONS];
+        policy[heavy] = 0.55;
+        policy[light] = 0.45;
+        let mut config = settings(17, 1.0);
+        config.depth = Some(1);
+        let mut root = Root::new(
+            world.observation(0),
+            bit(heavy) | bit(light),
+            &policy,
+            0.0,
+            random(),
+            config,
+        )
+        .unwrap();
+        for _ in 0..8 {
+            let leaves = root.prepare().unwrap();
+            finish_wave(&mut root, &leaves, 1.0);
+        }
+        assert_eq!(root.remaining, 1);
+        assert!(root.nodes[0].edges.iter().all(|edge| edge.visits == 8));
+        let (action, distribution, _, visits, _, _, _) = run(root, 1.0);
+        assert_eq!((action, visits[heavy], visits[light]), (light, 8, 9));
+        assert!(distribution[light] > distribution[heavy]);
+    }
+
+    #[test]
+    fn value_backup_keeps_its_sign_through_same_player_discards() {
+        let (world, action) = discard_position();
+        let mut policy = [0.0; ACTIONS];
+        policy[action] = 1.0;
+        let mut root = Root::new(
+            world.observation(0),
+            bit(action),
+            &policy,
+            0.0,
+            random(),
+            settings(5, 0.0),
+        )
+        .unwrap();
+        for _ in 0..4 {
+            let leaves = root.prepare().unwrap();
+            finish_wave(&mut root, &leaves, 0.5);
+        }
+        let leaves = root.prepare().unwrap();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].observation.viewer, 0);
+        let path = root.paths[0].edges.clone();
+        let actors: Vec<_> = path
+            .iter()
+            .map(|&(node, _)| root.nodes[node].actor)
+            .collect();
+        assert_eq!(actors, [0, 0, 0, 0, 1]);
+        let before: Vec<_> = path
+            .iter()
+            .map(|&(node, index)| {
+                let edge = &root.nodes[node].edges[index];
+                assert_eq!(edge.pending, 1);
+                (edge.visits, edge.total)
+            })
+            .collect();
+        finish_wave(&mut root, &leaves, 0.5);
+        for (((node, index), actor), (visits, total)) in path.into_iter().zip(actors).zip(before) {
+            let edge = &root.nodes[node].edges[index];
+            assert_eq!(edge.visits, visits + 1);
+            assert_eq!(edge.pending, 0);
+            assert_eq!(edge.total - total, if actor == 0 { 0.5 } else { -0.5 });
+        }
+    }
+
+    #[test]
+    fn full_turn_depth_counts_discards_as_part_of_one_turn() {
+        let (world, action) = discard_position();
+        let mut policy = [0.0; ACTIONS];
+        policy[action] = 1.0;
+        let unlimited = settings(128, 0.0);
+        let depth = |config| {
+            let root = Root::new(
+                world.observation(0),
+                bit(action),
+                &policy,
+                0.0,
+                random(),
+                config,
+            )
+            .unwrap();
+            run(root, 0.5).4
+        };
+        assert_eq!(
+            depth(Config {
+                turn_depth: Some(1),
+                ..unlimited
+            }),
+            4
+        );
+        assert_eq!(
+            depth(Config {
+                depth: Some(3),
+                ..unlimited
+            }),
+            3
+        );
+        assert!(depth(unlimited) > 4);
     }
 
     #[test]

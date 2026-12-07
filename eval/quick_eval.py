@@ -46,6 +46,7 @@ def quick_eval(
     steps = 0
     engine_ns = 0
     policy_ns = 0
+    decision_ns = 0
     latencies = {first: [], second: []}
     telemetry = {first: Counter(), second: Counter()}
     search_batches = Counter()
@@ -78,15 +79,18 @@ def quick_eval(
             if backend is None and parallel_games == 1:
                 policy, obs, mask, _ = cases[0]
                 actions = [policy.select_action(obs, mask)]
-                timings = [perf_counter_ns() - ready]
             else:
-                actions, timings = choose_batch(cases, backend, search_batches, evaluators)
+                actions = choose_batch(cases, backend, search_batches, evaluators)
             selected = perf_counter_ns()
-            for (_, _, world, _, labels), action, latency in zip(live, actions, timings, strict=True):
+            # The runner receives the wave's actions together, including when
+            # only some of its policies trigger a search.
+            latency = selected - ready
+            for (_, _, world, _, labels), action in zip(live, actions, strict=True):
                 latencies[labels[world.active_player]].append(latency)
                 world.step(action)
             engine_ns += ready - start + perf_counter_ns() - selected
-            policy_ns += selected - ready
+            policy_ns += latency
+            decision_ns += latency * len(live)
             steps += len(live)
             active = [world.winners is None for _, _, world, _, _ in group]
             if not any(active):
@@ -138,7 +142,8 @@ def quick_eval(
         "average_turns": turns / games, "micro_steps": steps,
         "engine_ms_per_step": engine_ns / steps / 1e6,
         "engine_steps_per_second": steps * 1e9 / engine_ns,
-        "policy_ms_per_step": policy_ns / steps / 1e6,
+        "policy_ms_per_step": decision_ns / steps / 1e6,
+        "amortized_policy_ms_per_step": policy_ns / steps / 1e6,
         **policies[primary], "policy_metrics": policies,
         "game_telemetry": game_telemetry,
         **({"mean_leaf_batch": search_batches["leaf_rows"] / search_batches["leaf_batches"],
@@ -218,7 +223,7 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--threads", type=int, default=1)
-    parser.add_argument("--parallel-games", type=int)
+    parser.add_argument("--parallel-games", type=int, default=1)
     parser.add_argument("--amp", action="store_true", help="Use CUDA BF16 autocast")
     parser.add_argument("--hybrid-mode", choices=("system1", "endgame", "gated", "always"), default="gated")
     parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
@@ -243,7 +248,7 @@ def main() -> None:
         parser.error("--games must be a positive even number")
     if args.threads < 1:
         parser.error("--threads must be positive")
-    if args.parallel_games is not None and args.parallel_games < 1:
+    if args.parallel_games < 1:
         parser.error("--parallel-games must be positive")
     if args.amp:
         import torch
@@ -261,12 +266,11 @@ def main() -> None:
     names = (args.agent_a, args.agent_b)
     if names[0] == names[1]:
         names = (f"{names[0]}_a", f"{names[1]}_b")
-    parallel_games = args.parallel_games or (8 if backend is not None else 1)
     report = quick_eval(catalog, args.games, args.seed, contender=contender, opponent=opponent, names=names,
-                        backend=backend, parallel_games=parallel_games)
+                        backend=backend, parallel_games=args.parallel_games)
     report["catalog"] = source
     report["backend"] = "rust" if backend is not None else "python"
-    report["parallel_games"] = parallel_games
+    report["parallel_games"] = args.parallel_games
     if args.feature_samples:
         report.update(benchmark_features(catalog, args.seed, args.feature_samples, backend))
     payload = json.dumps(report, indent=2) + "\n"
