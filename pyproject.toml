@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arkenstone"
+version = "0.1.0"
+description = "Configurable resource-market engine and planning features"
+requires-python = ">=3.11"
+
+[project.optional-dependencies]
+test = ["pytest>=7.4"]
+
+[tool.setuptools.packages.find]
+include = ["engine", "features", "agents", "eval"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

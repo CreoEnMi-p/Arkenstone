@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Noble tiles",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "required": ["id", "points", "requirements"],
+    "properties": {
+      "id": {"type": "integer", "minimum": 0},
+      "points": {"type": "integer", "minimum": 0},
+      "requirements": {
+        "type": "object",
+        "propertyNames": {"enum": ["white", "blue", "green", "red", "black"]},
+        "additionalProperties": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}
