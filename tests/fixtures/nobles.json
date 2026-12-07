@@ -1,0 +1,7 @@
+[
+  {"id":1101,"points":3,"requirements":{"white":2,"blue":2,"red":1}},
+  {"id":1102,"points":3,"requirements":{"blue":2,"green":2,"black":1}},
+  {"id":1103,"points":3,"requirements":{"green":2,"red":2,"white":1}},
+  {"id":1104,"points":3,"requirements":{"red":2,"black":2,"blue":1}},
+  {"id":1105,"points":3,"requirements":{"black":2,"white":2,"green":1}}
+]

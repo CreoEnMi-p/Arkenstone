@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Development cards",
+  "type": "array",
+  "minItems": 1,
+  "items": {
+    "type": "object",
+    "required": ["id", "level", "color", "points", "cost"],
+    "properties": {
+      "id": {"type": "integer", "minimum": 0},
+      "level": {"enum": [1, 2, 3]},
+      "color": {"enum": ["white", "blue", "green", "red", "black"]},
+      "points": {"type": "integer", "minimum": 0},
+      "cost": {
+        "type": "object",
+        "propertyNames": {"enum": ["white", "blue", "green", "red", "black"]},
+        "additionalProperties": {"type": "integer", "minimum": 0}
+      }
+    }
+  }
+}
