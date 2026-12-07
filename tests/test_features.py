@@ -1,6 +1,8 @@
 from random import Random
 
+from agents import GreedyAgent
 from engine import Action, Card, Catalog, Rules, WorldState
+from engine.actions import TAKE_SETS
 from features.entities import extract_features, two_card_plans
 
 
@@ -29,6 +31,40 @@ def test_two_card_plan_can_unlock_unreachable_purchase():
     plans = two_card_plans(obs, 0, ((first, 1, True), (second, None, True)))
     assert any(plan.cards == (1, 2) and plan.points == 5 for plan in plans)
     assert features.players[0].clock.projected_turns is not None
+
+
+def test_market_target_can_fund_its_own_purchase_via_reservation():
+    target = Card(1, 1, 1, 1, (5, 0, 0, 0, 0))
+    world = WorldState.new(Catalog((target,), ()), rules=Rules(target_points=1), seed=2)
+    obs = world.get_observation(0)
+    features = extract_features(obs)
+    assert features.cards[0].turns == (5, 5)
+    assert features.players[0].clock.projected_turns == 5
+    assert GreedyAgent().select_action(obs, world.legal_mask()) == Action.TAKE_DOUBLE
+
+    for action in (
+        Action.TAKE_DOUBLE,
+        Action.TAKE_DOUBLE + 4,
+        TAKE_SETS.index((0, 1, 2)),
+        Action.TAKE_DOUBLE + 3,
+        TAKE_SETS.index((0, 1, 2)),
+        TAKE_SETS.index((1, 3, 4)),
+        Action.RESERVE_MARKET,
+        TAKE_SETS.index((2, 3, 4)),
+        Action.BUY_RESERVED,
+    ):
+        world.step(action)
+
+    assert world.turn == 9  # Five turns for player zero, four for player one.
+    assert world.players[0].purchased == [target]
+
+
+def test_second_market_target_can_fund_its_own_purchase():
+    first = Card(1, 1, 0, 1, (0, 0, 0, 0, 0))
+    second = Card(2, 1, 1, 2, (5, 0, 0, 0, 0))
+    world = WorldState.new(Catalog((first, second), ()), seed=2)
+    plans = two_card_plans(world.get_observation(0), 0, ((first, 1, True), (second, 5, True)))
+    assert any(plan.cards == (1, 2) and plan.turns == 6 for plan in plans)
 
 
 def test_tokens_do_not_expose_the_identity_or_features_of_hidden_reservations(catalog):

@@ -58,8 +58,8 @@ class GreedyAgent:
         available = [(card, slot) for slot, card in enumerate(obs.market) if card is not None]
         available.extend((reserve.card, None) for reserve in player.reserves)
         ranked = []
+        budget = reserve_gold_budget(obs, player)
         for card, slot in available:
-            budget = reserve_gold_budget(obs, player, exclude_market=slot is not None)
             turns = purchase_turns(card, player, obs.bank, budget)
             if turns is not None:
                 ranked.append((card_value(card) / (turns + 0.25) ** 1.5, card, slot))

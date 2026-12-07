@@ -74,8 +74,9 @@ class EntityFeatures:
     relative_progress: tuple[int | None, ...]
 
 
-def reserve_gold_budget(obs: ActorObservation, player: PlayerObservation, *, exclude_market: int = 0) -> int:
-    sources = sum(card is not None for card in obs.market) + sum(obs.deck_sizes) - exclude_market
+def reserve_gold_budget(obs: ActorObservation, player: PlayerObservation) -> int:
+    # Reserving a market target gives gold and keeps that card available to its buyer.
+    sources = sum(card is not None for card in obs.market) + sum(obs.deck_sizes)
     return min(obs.bank[GOLD], RESERVE_LIMIT - len(player.reserves), sources)
 
 
@@ -159,10 +160,11 @@ def two_card_plans(obs: ActorObservation, player_id: int, candidates: tuple[Cand
         held = tuple(have - pay for have, pay in zip(player.tokens, spent))
         bank = tuple(stock + pay for stock, pay in zip(obs.bank, spent))
         reserve_slots = len(player.reserves) - (not first_on_market)
-        for second, _, second_on_market in candidates:
+        remaining_sources = sources - first_on_market
+        for second, _, _ in candidates:
             if first.id == second.id:
                 continue
-            budget = min(bank[GOLD], RESERVE_LIMIT - reserve_slots, sources - first_on_market - second_on_market)
+            budget = min(bank[GOLD], RESERVE_LIMIT - reserve_slots, remaining_sources)
             second_turns = _second_leg(second, bonuses, held, bank, budget)
             if second_turns is None:
                 continue
@@ -197,9 +199,9 @@ def extract_features(obs: ActorObservation, *, planner: Planner = two_card_plans
         (noble.points for noble in obs.nobles if noble is not None), default=0,
     )
     for player_id, player in enumerate(obs.players):
-        budgets = (reserve_gold_budget(obs, player), reserve_gold_budget(obs, player, exclude_market=1))
+        reserve_budget = reserve_gold_budget(obs, player)
         times = tuple(
-            purchase_turns(card, player, obs.bank, budgets[owner is None])
+            purchase_turns(card, player, obs.bank, reserve_budget)
             if card is not None and owner in (None, player_id) else None
             for card, _, owner, _ in cards
         )
