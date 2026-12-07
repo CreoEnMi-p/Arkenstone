@@ -22,6 +22,12 @@ def measured(profile, stage, function, *args):
         profile[stage] += perf_counter_ns() - start
 
 
+def _record_cuda(profile, root, events):
+    prefix = "root" if root else "leaf"
+    for stage, first, last in zip(("h2d", "gpu", "d2h"), events, events[1:]):
+        profile[f"{prefix}_{stage}"] += int(first.elapsed_time(last) * 1_000_000)
+
+
 @dataclass
 class _CapturedBatch:
     graph: torch.cuda.CUDAGraph
@@ -55,23 +61,18 @@ class _Pending:
     count: int
     root: bool
     capture: _CapturedBatch | None
-    eager: Prediction | None
+    eager: tuple[torch.Tensor, ...] | None
     profile: Counter | None
 
     def result(self):
         if self.capture is None:
-            prediction = self.eager
             if self.root:
-                return prediction
-            return prediction.logits.contiguous().numpy(), prediction.value.contiguous().numpy()
+                return Prediction(*self.eager)
+            return tuple(head.contiguous().numpy() for head in self.eager)
         capture = self.capture
         capture.ready.synchronize()
         if self.profile is not None:
-            stages = ("h2d", "gpu", "d2h")
-            prefix = "root" if self.root else "leaf"
-            events = (*capture.events, capture.ready)
-            for stage, first, last in zip(stages, events, events[1:]):
-                self.profile[f"{prefix}_{stage}"] += int(first.elapsed_time(last) * 1_000_000)
+            _record_cuda(self.profile, self.root, (*capture.events, capture.ready))
 
         count, width = self.count, len(capture.tokens)
         output = capture.host_output
@@ -90,8 +91,9 @@ class _Pending:
 class NativeEvaluator:
     """One evaluator per frozen-weight rollout or evaluation scope.
 
-    A CUDA request owns its slot until result() completes. Root batches include
-    auxiliary heads. Leaf batches copy only logits and value to the host.
+    A CUDA request owns its slot until result() completes. The returned views
+    must be consumed before reusing that slot. Root batches include auxiliary
+    heads. Leaf batches copy only logits and value to the host.
     """
 
     def __init__(self, agent, *, profile=None):
@@ -151,8 +153,8 @@ class NativeEvaluator:
             tokens, masks = torch.from_numpy(tokens), torch.from_numpy(masks)
         count = len(tokens)
         if not self.use_graph:
-            pred = self.agent.predict_batch(tokens, masks)
-            return _Pending(count, root, None, Prediction(*(head.float().cpu() for head in pred)), None)
+            output = self._eager(tokens, masks, root)
+            return _Pending(count, root, None, output, None)
         width = self.batch_width(count)
         key = root, lane, width
         with torch.cuda.device(self.agent.device):
@@ -163,6 +165,24 @@ class NativeEvaluator:
                 )
             capture.enqueue(tokens, masks, count)
         return _Pending(count, root, capture, None, self.profile)
+
+    def _eager(self, tokens, masks, root):
+        agent = self.agent
+        if self.profile is None or agent.device.type != "cuda":
+            prediction = agent.predict_batch(tokens, masks)
+            return tuple(head.float().cpu() for head in (prediction if root else prediction[:2]))
+        with torch.cuda.device(agent.device):
+            events = tuple(torch.cuda.Event(enable_timing=True) for _ in range(4))
+            events[0].record()
+            tokens, masks = tokens.to(agent.device), masks.to(agent.device)
+            events[1].record()
+            prediction = agent.predict_batch(tokens, masks)
+            events[2].record()
+            output = tuple(head.float().cpu() for head in (prediction if root else prediction[:2]))
+            events[3].record()
+            events[3].synchronize()
+        _record_cuda(self.profile, root, events)
+        return output
 
     def predict(self, tokens, masks):
         self.refresh_weights()

@@ -211,6 +211,25 @@ def test_native_determination_spills_for_large_custom_catalogs(native):
         assert actual.get_observation(index) == expected.get_observation(index)
 
 
+def test_native_request_unpacks_only_when_needed_and_caches_the_observation(native, catalog):
+    pytest.importorskip("torch")
+    from train.gumbel_az import _proven_action
+    from train.parallel import GameSpec, Request, Timing
+
+    backend = NativeBackend(native, catalog)
+    backend.profile = Counter()
+    world = backend.world(430)
+    mask = world.legal_mask()
+    native_obs = world.position()
+    tokens, legal = backend.encode([native_obs], [mask], True)
+    request = Request(GameSpec(0, 430, 0, "self", 1, 2), 0, "learner", Timing((0, 0), (False, False)),
+                      tokens[0], legal[0], None, mask, native_obs, backend)
+    assert request.target_points == 15 and _proven_action(request) is None
+    assert backend.profile["unpack_count"] == 0
+    assert request.observation is request.observation
+    assert backend.profile["unpack_count"] == 1
+
+
 def test_native_paired_eval_preserves_seeded_seat_and_score_results(native, catalog):
     from eval.quick_eval import quick_eval
 

@@ -290,15 +290,17 @@ def _parse(argv):
     parser.add_argument("--final-eval-seed", type=int, default=958193)
     parser.add_argument("--final-eval", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
-    for name, smoke, regular in (("waves", 2, 100), ("games_per_wave", 4, 16), ("num_workers", 4, 8),
+    for name, smoke, regular in (("waves", 2, 100), ("games_per_wave", 4, 16),
                                  ("warmup_games", 2, 32), ("fast_simulations", 4, 16),
                                  ("deep_simulations", 16, 128), ("eval_games", 2, 16),
                                  ("eval_simulations", 4, 32), ("eval_every", 1, 5)):
         if getattr(args, name) is None:
             setattr(args, name, smoke if args.smoke else regular)
-    if min(args.waves, args.games_per_wave, args.num_workers, args.fast_simulations, args.deep_simulations,
+    if min(args.waves, args.games_per_wave, args.fast_simulations, args.deep_simulations,
            args.batch_size, args.eval_simulations, args.replay_capacity, args.eval_every) < 1:
         parser.error("training, evaluation and search counts must be positive")
+    if args.num_workers is not None and args.num_workers < 1:
+        parser.error("--num-workers must be positive")
     if args.warmup_games < 0 or not 0 <= args.warmup_steps < args.decay_steps:
         parser.error("invalid warmup or cosine schedule")
     if args.rust_threads is not None and args.rust_threads < 1:
@@ -335,6 +337,11 @@ def main(argv: list[str] | None = None) -> None:
         native = load_native(args.backend)
     except RuntimeError as error:
         parser.error(str(error))
+    native_cuda = native is not None and device.type == "cuda"
+    if args.num_workers is None:
+        args.num_workers = 4 if args.smoke else (16 if native_cuda else 8)
+    if args.rust_threads is None and native_cuda:
+        args.rust_threads = 8
     model, metadata = (load_checkpoint(args.resume or args.checkpoint, device, load_training_state=bool(args.resume))
                        if args.resume or args.checkpoint else (build_model(model_config(args)).to(device), {}))
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)

@@ -86,6 +86,8 @@ cargo test --manifest-path rust/Cargo.toml
 
 冻结权重期间，样本独立的 CUDA BF16 eval 模型复用根和叶的 CUDA Graph 及固定页缓冲。BatchNorm 等模型使用 eager 推理。启用 `--double-buffer` 时，单个 GPU 调用方通过独立的 A/B 缓冲运行推理，Rust 在传输和前向期间准备另一组搜索。每局保留独立随机流、逐波回传和回放顺序。`--rust-threads` 配置 Rayon 工作线程，`--num-workers` 控制自博弈并发。`--profile` 在自博弈日志记录准备、编码、传输、前向和 Python 接口的阶段耗时，CPU 工作线程时间与墙钟时间采用不同字段。
 
+常规 CUDA 自博弈默认单缓冲、16 局并发和 8 个 Rayon 线程，沿用每波 16 局的训练节奏。需要加大采集批次时，可同时提高 `--games-per-wave` 和 `--num-workers`。
+
 ```powershell
 python -m train.gumbel_az --backend rust --device cuda --amp --checkpoint results/run/best.pt --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts --output-dir results/az
 python -m eval.quick_eval --backend rust --parallel-games 4 --device cuda --amp --agent-a hybrid --checkpoint-a results/az/best.pt --agent-b greedy --hybrid-mode always --simulations 128 --games 8 --output results/az-eval.json
