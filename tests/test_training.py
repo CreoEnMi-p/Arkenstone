@@ -8,6 +8,8 @@ from engine import Action, Card, Catalog, Noble, Phase, Rules, WorldState
 from nn.checkpoints import load_checkpoint
 from train.data import EpisodeTrace, Timing, horizon_targets
 from train.smoke import main as smoke_main
+from train import ppo
+from nn.models import ModelConfig, build_model
 
 
 def test_deadline_labels_use_each_seats_own_turns_and_mask_censoring():
@@ -60,3 +62,20 @@ def test_cpu_bc_ppo_and_paired_eval_smoke(tmp_path, architecture):
     for opponent in ("random", "greedy"):
         assert evaluation[opponent]["games"] == 2
         assert f"{architecture}_win_rate" in evaluation[opponent]
+
+
+@pytest.mark.parametrize("options, expected", [([], 0.0), (["--eval-temperature", "0.4"], 0.4)])
+def test_ppo_matchups_use_configured_evaluation_temperature(catalog, monkeypatch, tmp_path, options, expected):
+    _, args = ppo._parse(["--from-scratch", "--output-dir", str(tmp_path), *options])
+    model = build_model(ModelConfig("mlp", hidden=16))
+    observed = []
+
+    def record(catalog, games, seed, *, contender, opponent, names):
+        observed.append(contender(seed).temperature)
+        if names[-1] == "history":
+            observed.append(opponent(seed).temperature)
+        return {}
+
+    monkeypatch.setattr(ppo, "quick_eval", record)
+    ppo._matchups(catalog, model, model, args)
+    assert observed == [expected, expected, expected]

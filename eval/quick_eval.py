@@ -155,7 +155,8 @@ def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace
         from search.gate import GateConfig
         from search.gumbel import SearchConfig
 
-        search = SearchConfig(args.simulations, args.search_depth)
+        search = SearchConfig(args.simulations, args.search_depth, value_weight=args.value_weight,
+                              gumbel_scale=args.gumbel_scale, q_norm=args.q_norm)
         gate = GateConfig(args.gate_entropy, args.gate_confidence, args.gate_threat_score,
                           args.gate_threat_probability, args.gate_disagreement)
         return lambda seed: HybridAgent(NeuralAgent(model, temperature=args.temperature, seed=seed), seed=seed,
@@ -182,6 +183,9 @@ def main() -> None:
     parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--simulations", type=int, default=16)
     parser.add_argument("--search-depth", type=int, default=3)
+    parser.add_argument("--gumbel-scale", type=float, default=0.0)
+    parser.add_argument("--value-weight", type=float, default=1.0)
+    parser.add_argument("--q-norm", choices=("none", "minmax"), default="none")
     parser.add_argument("--gate-entropy", type=float, default=0.78)
     parser.add_argument("--gate-confidence", type=float, default=0.60)
     parser.add_argument("--gate-threat-score", type=int, default=10)
