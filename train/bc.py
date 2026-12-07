@@ -32,7 +32,8 @@ def collect_game(catalog: Catalog, seed: int, rng: Random, epsilon: float, physi
         exploratory = rng.choice(tuple(mask.actions())) if rng.random() < epsilon else label
         trace.step(exploratory)
         if world.winners is not None:
-            return [trace.example(frame) for frame in frames]
+            result = trace.result()
+            return [result.example(frame) for frame in frames]
     raise RuntimeError(f"BC game exceeded {MAX_STEPS_PER_GAME} micro-steps, seed={seed}")
 
 

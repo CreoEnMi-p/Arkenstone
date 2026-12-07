@@ -10,10 +10,10 @@ requires-python = ">=3.11"
 
 [project.optional-dependencies]
 test = ["pytest>=7.4"]
-train = ["torch>=2.4"]
+train = ["torch>=2.4", "numpy>=1.24"]
 
 [tool.setuptools.packages.find]
-include = ["engine", "features", "agents", "eval", "nn", "train"]
+include = ["engine", "features", "agents", "eval", "nn", "search", "train"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

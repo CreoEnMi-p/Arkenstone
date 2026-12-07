@@ -3,6 +3,8 @@
 import argparse
 import json
 import sys
+from collections import Counter
+from math import ceil
 from pathlib import Path
 from random import Random
 from time import perf_counter_ns
@@ -38,6 +40,9 @@ def quick_eval(
     steps = 0
     engine_ns = 0
     policy_ns = 0
+    latencies = {first: [], second: []}
+    telemetry = {first: Counter(), second: Counter()}
+    game_telemetry = []
     for _ in range(games // 2):
         board_seed, policy_seed = random.getrandbits(64), random.getrandbits(64)
         for contender_seat in range(2):
@@ -45,6 +50,7 @@ def quick_eval(
             policies = [contender(policy_seed), opponent(policy_seed)]
             if contender_seat:
                 policies.reverse()
+            labels = (second, first) if contender_seat else (first, second)
             for _ in range(MAX_STEPS_PER_GAME):
                 actor = world.active_player
                 start = perf_counter_ns()
@@ -56,6 +62,7 @@ def quick_eval(
                 world.step(action)
                 engine_ns += (ready - start) + (perf_counter_ns() - selected)
                 policy_ns += selected - ready
+                latencies[labels[actor]].append(selected - ready)
                 steps += 1
                 if world.winners is not None:
                     break
@@ -71,9 +78,31 @@ def quick_eval(
             scores[first] += world.players[contender_seat].score
             scores[second] += world.players[1 - contender_seat].score
             turns += world.turn
+            for label, policy in zip(labels, policies):
+                counts = getattr(policy, "telemetry", None)
+                if counts is not None:
+                    telemetry[label].update(counts)
+                    game_telemetry.append({"board_seed": board_seed, "policy": label,
+                                           "seat": labels.index(label), **dict(counts)})
 
     wins = sum(seat["wins"] for seat in results)
     draws = sum(seat["draws"] for seat in results)
+    def policy_metrics(name):
+        timings = sorted(latencies[name])
+        counts = telemetry[name]
+        total = counts["decisions"] or len(timings)
+        return {
+            "mean_step_ms": sum(timings) / len(timings) / 1e6,
+            "p95_step_ms": timings[ceil(0.95 * len(timings)) - 1] / 1e6,
+            "system2_trigger_rate": counts["system2"] / total,
+            "endgame_trigger_rate": counts["endgame"] / total,
+            "endgame_override_rate": counts["endgame_override"] / total,
+            "gumbel_trigger_rate": counts["gumbel"] / total,
+            "trigger_reasons": {key: count for key, count in counts.items() if key.startswith(("gate:", "tactic:"))},
+        }
+
+    policies = {name: policy_metrics(name) for name in names}
+    primary = first if telemetry[first] or not telemetry[second] else second
     return {
         "seed": seed, "games": games,
         f"{first}_wins": wins, f"{second}_wins": games - wins - draws, "draws": draws,
@@ -84,6 +113,8 @@ def quick_eval(
         "engine_ms_per_step": engine_ns / steps / 1e6,
         "engine_steps_per_second": steps * 1e9 / engine_ns,
         "policy_ms_per_step": policy_ns / steps / 1e6,
+        **policies[primary], "policy_metrics": policies,
+        "game_telemetry": game_telemetry,
     }
 
 
@@ -117,8 +148,18 @@ def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace
 
     torch.set_num_threads(args.threads)
     model, _ = load_checkpoint(checkpoint, args.device)
-    if model.config.architecture != name:
+    if name != "hybrid" and model.config.architecture != name:
         parser.error(f"{checkpoint} is {model.config.architecture}, expected {name}")
+    if name == "hybrid":
+        from agents.hybrid import HybridAgent
+        from search.gate import GateConfig
+        from search.gumbel import SearchConfig
+
+        search = SearchConfig(args.simulations, args.search_depth)
+        gate = GateConfig(args.gate_entropy, args.gate_confidence, args.gate_threat_score,
+                          args.gate_threat_probability, args.gate_disagreement)
+        return lambda seed: HybridAgent(NeuralAgent(model, temperature=args.temperature, seed=seed), seed=seed,
+                                        mode=args.hybrid_mode, endgame=args.endgame, search=search, gate=gate)
     return lambda seed: NeuralAgent(model, temperature=args.temperature, seed=seed)
 
 
@@ -129,7 +170,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--feature-samples", type=int, default=0)
     parser.add_argument("--output", type=Path)
-    policies = ("random", "greedy", "mlp", "entity_attention")
+    policies = ("random", "greedy", "mlp", "entity_attention", "hybrid")
     parser.add_argument("--agent-a", choices=policies, default="greedy")
     parser.add_argument("--agent-b", choices=policies, default="random")
     parser.add_argument("--checkpoint-a", type=Path)
@@ -137,6 +178,15 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--hybrid-mode", choices=("system1", "endgame", "gated", "always"), default="gated")
+    parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--simulations", type=int, default=16)
+    parser.add_argument("--search-depth", type=int, default=3)
+    parser.add_argument("--gate-entropy", type=float, default=0.78)
+    parser.add_argument("--gate-confidence", type=float, default=0.60)
+    parser.add_argument("--gate-threat-score", type=int, default=10)
+    parser.add_argument("--gate-threat-probability", type=float, default=0.75)
+    parser.add_argument("--gate-disagreement", type=float, default=0.15)
     args = parser.parse_args()
     if args.feature_samples < 0:
         parser.error("--feature-samples must be >= 0")

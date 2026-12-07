@@ -42,8 +42,17 @@ class NeuralAgent:
 
     @torch.inference_mode()
     def predict(self, tokens: torch.Tensor, mask: torch.Tensor) -> Prediction:
+        return self.predict_batch(tokens.unsqueeze(0), mask.unsqueeze(0))
+
+    @torch.inference_mode()
+    def predict_batch(self, tokens: torch.Tensor, masks: torch.Tensor) -> Prediction:
         with torch.autocast(device_type=self.device.type, dtype=torch.bfloat16, enabled=self.amp):
-            return self.model(tokens.unsqueeze(0).to(self.device), mask.unsqueeze(0).to(self.device))
+            return self.model(tokens.to(self.device), masks.to(self.device))
+
+    @torch.inference_mode()
+    def predict_observations(self, observations: list[tuple[ActorObservation, LegalMask]]) -> Prediction:
+        tokens, masks = zip(*(self.encode(obs, mask) for obs, mask in observations))
+        return self.predict_batch(torch.stack(tokens), torch.stack(masks))
 
     def _distribution(self, logits: torch.Tensor) -> torch.distributions.Categorical:
         scaled = logits if self.temperature == 0 else (logits - logits.max()) / self.temperature
@@ -64,12 +73,16 @@ class NeuralAgent:
     @torch.inference_mode()
     def decide(self, obs: ActorObservation, legal_mask: LegalMask) -> NeuralDecision:
         """Return policy statistics. Greedy selection reports the unscaled distribution."""
-        prediction = self.predict(*self.encode(obs, legal_mask))
+        return self.describe(self.predict(*self.encode(obs, legal_mask)), obs.rules.target_points)
+
+    @torch.inference_mode()
+    def describe(self, prediction: Prediction, target_points: int) -> NeuralDecision:
+        """Interpret a single row, optionally sliced from a batched prediction."""
         dist = self._distribution(prediction.logits)
         return NeuralDecision(
             self._action(dist).item(), tuple(dist.probs[0].tolist()), dist.entropy().item(), prediction.value.item(),
             tuple(tuple(row) for row in prediction.horizon_logits[0].sigmoid().tolist()),
-            prediction.score_diff.item() * obs.rules.target_points,
+            prediction.score_diff.item() * target_points,
         )
 
     @torch.inference_mode()

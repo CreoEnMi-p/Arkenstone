@@ -14,6 +14,24 @@ class Timing:
     reached: tuple[bool, bool]
 
 
+@dataclass(frozen=True)
+class EpisodeResult:
+    completed: tuple[int, int]
+    first_hit: tuple[int | None, int | None]
+    winners: tuple[int, ...]
+    scores: tuple[int, int]
+    target: int
+
+    def outcome(self, seat: int) -> float:
+        return 0.0 if not self.winners else (1.0 if seat in self.winners else -1.0)
+
+    def example(self, frame: "Frame") -> "Example":
+        seat = frame.seat
+        targets, valid = horizon_targets(frame.timing, seat, self.first_hit, self.completed)
+        score_diff = (self.scores[seat] - self.scores[1 - seat]) / self.target
+        return Example(frame, self.outcome(seat), targets, valid, score_diff)
+
+
 class EpisodeTrace:
     def __init__(self, world: WorldState) -> None:
         self.world = world
@@ -33,18 +51,17 @@ class EpisodeTrace:
         if self.world.turn != previous_turn:
             self.completed[actor] += 1
 
-    def outcome(self, seat: int) -> float:
+    def result(self) -> EpisodeResult:
         if self.world.winners is None:
             raise ValueError("outcome requires a completed game")
-        if not self.world.winners:
-            return 0.0
-        return 1.0 if seat in self.world.winners else -1.0
+        return EpisodeResult(tuple(self.completed), tuple(self.first_hit), self.world.winners,
+                             tuple(player.score for player in self.world.players), self.world.rules.target_points)
 
     def example(self, frame: "Frame") -> "Example":
-        seat = frame.seat
-        targets, valid = horizon_targets(frame.timing, seat, tuple(self.first_hit), tuple(self.completed))
-        scores = self.world.players[seat].score - self.world.players[1 - seat].score
-        return Example(frame, self.outcome(seat), targets, valid, scores / self.world.rules.target_points)
+        return self.result().example(frame)
+
+    def outcome(self, seat: int) -> float:
+        return self.result().outcome(seat)
 
 
 def horizon_targets(
