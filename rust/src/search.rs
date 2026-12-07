@@ -1,6 +1,8 @@
 use crate::engine::{actions, bit, Mask, Observation, Position, World, ACTIONS};
 use crate::random::Random;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::time::Instant;
 
 pub type ConfigWire = (
     usize,
@@ -236,7 +238,7 @@ pub struct Leaf {
 }
 
 struct Path {
-    edges: Vec<(usize, usize)>,
+    edges: SmallVec<[(usize, usize); 8]>,
     outcome: Outcome,
 }
 
@@ -250,8 +252,8 @@ pub struct Root {
     rng: Random,
     config: Config,
     nodes: Vec<Node>,
-    public: HashMap<PublicBranch, usize>,
-    information_sets: HashMap<(usize, PrivateCards), usize>,
+    public: FxHashMap<PublicBranch, usize>,
+    information_sets: FxHashMap<(usize, PrivateCards), usize>,
     active: Vec<usize>,
     perturbed: Vec<f64>,
     remaining: usize,
@@ -259,6 +261,7 @@ pub struct Root {
     paths: Vec<Path>,
     max_depth: usize,
     depth_total: usize,
+    profile_ns: Option<[u64; 3]>,
 }
 
 pub type SearchResult = (usize, Vec<f64>, f64, Vec<usize>, usize, f64, Vec<u32>);
@@ -314,8 +317,8 @@ impl Root {
             rng,
             config,
             nodes: vec![root],
-            public: HashMap::new(),
-            information_sets: HashMap::new(),
+            public: FxHashMap::default(),
+            information_sets: FxHashMap::default(),
             active,
             perturbed,
             remaining: config.simulations,
@@ -323,7 +326,16 @@ impl Root {
             paths: Vec::new(),
             max_depth: 0,
             depth_total: 0,
+            profile_ns: None,
         })
+    }
+
+    pub fn enable_profiling(&mut self) {
+        self.profile_ns = Some([0; 3]);
+    }
+
+    pub fn timings(&self) -> [u64; 3] {
+        self.profile_ns.unwrap_or_default()
     }
 
     fn finish_round(&mut self) {
@@ -365,8 +377,14 @@ impl Root {
     }
 
     fn simulate(&mut self, index: usize, leaves: &mut Vec<Leaf>) -> Result<(), &'static str> {
+        let profiling = self.profile_ns.is_some();
+        let sampling = profiling.then(Instant::now);
         let mut world = World::sample(&self.observation, &mut self.rng)?;
-        let mut edges = Vec::new();
+        let mut timings = [0; 3];
+        if let Some(start) = sampling {
+            timings[0] += start.elapsed().as_nanos() as u64;
+        }
+        let mut edges = SmallVec::new();
         let mut node = 0;
         let mut index = index;
         let mut history = 0;
@@ -375,7 +393,11 @@ impl Root {
             let action = edge.action;
             edges.push((node, index));
             edge.pending += 1;
+            let stepping = profiling.then(Instant::now);
             world.step_legal(action);
+            if let Some(start) = stepping {
+                timings[1] += start.elapsed().as_nanos() as u64;
+            }
             if let Some(winners) = &world.position.winners {
                 let value = if winners.is_empty() {
                     0.0
@@ -390,6 +412,7 @@ impl Root {
             // Build a public history independently of both actors' private cards.
             // At a fixed public history, the active player's hidden reserves are
             // the only fields that can distinguish two of that player's observations.
+            let indexing = profiling.then(Instant::now);
             let actor = world.position.active;
             let mut public = world.observation(actor);
             let mut hidden = [None; crate::engine::RESERVE_LIMIT];
@@ -423,6 +446,9 @@ impl Root {
                     mask: world.legal_mask(),
                 });
             }
+            if let Some(start) = indexing {
+                timings[2] += start.elapsed().as_nanos() as u64;
+            }
             let depth = edges.len();
             let turns = world.position.turn - self.observation.position.turn;
             let child = &self.nodes[node];
@@ -437,6 +463,11 @@ impl Root {
         self.max_depth = self.max_depth.max(edges.len());
         self.depth_total += edges.len();
         self.paths.push(Path { edges, outcome });
+        if let Some(total) = &mut self.profile_ns {
+            for (total, time) in total.iter_mut().zip(timings) {
+                *total += time;
+            }
+        }
         Ok(())
     }
 
@@ -786,7 +817,8 @@ mod tests {
             card: Some(0),
             hidden: true,
         });
-        world.decks[0] = vec![1];
+        world.decks[0].clear();
+        world.decks[0].push(1);
         let root_action = TAKE_DOUBLE;
         let reply = TAKE_DOUBLE + 1;
         let continuation = TAKE_DOUBLE + 2;

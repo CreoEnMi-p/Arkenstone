@@ -1,5 +1,7 @@
 use crate::acquisition::minimum_turns;
 use crate::engine::*;
+use smallvec::SmallVec;
+use std::cell::RefCell;
 
 pub const RAW: usize = 32;
 pub const WIDTH: usize = RAW + 10;
@@ -10,6 +12,11 @@ const PLAYERS: usize = NOBLES + MAX_NOBLES;
 const BANK: usize = PLAYERS + 2;
 pub const ROWS: usize = BANK + 1;
 pub const CELLS: usize = ROWS * WIDTH;
+const CANDIDATES: usize = MARKET + RESERVE_LIMIT;
+
+thread_local! {
+    static PLANS: RefCell<Vec<Plan>> = RefCell::new(Vec::with_capacity(CANDIDATES * CANDIDATES));
+}
 
 #[derive(Clone, Copy)]
 struct Candidate {
@@ -82,6 +89,20 @@ fn second_leg(card: &Card, bonus: &Colors, held: &Gems, bank: &Gems, reserve: i6
 }
 
 pub fn physics(obs: &Observation, seat: usize, with_frontier: bool) -> Physics {
+    PLANS.with_borrow_mut(|plans| {
+        plans.clear();
+        physics_with_plans(obs, seat, with_frontier, plans)
+    })
+}
+
+type SecondLegs = (Gems, i64, [Option<i64>; CANDIDATES]);
+
+fn physics_with_plans(
+    obs: &Observation,
+    seat: usize,
+    with_frontier: bool,
+    plans: &mut Vec<Plan>,
+) -> Physics {
     let pos = &obs.position;
     let player = &pos.players[seat];
     let market_count = pos.market.iter().flatten().count();
@@ -99,7 +120,7 @@ pub fn physics(obs: &Observation, seat: usize, with_frontier: bool) -> Physics {
             reserve,
         )
     };
-    let mut candidates = Vec::with_capacity(market_count + player.reserves.len());
+    let mut candidates = SmallVec::<[Candidate; CANDIDATES]>::new();
     let mut market_turns = [None; MARKET];
     let mut reserved_turns = [None; RESERVE_LIMIT];
     for (slot, card) in pos.market.iter().enumerate() {
@@ -125,7 +146,7 @@ pub fn physics(obs: &Observation, seat: usize, with_frontier: bool) -> Physics {
         }
     }
 
-    let mut nobles: Vec<_> = pos
+    let mut nobles: SmallVec<[_; MAX_NOBLES]> = pos
         .nobles
         .iter()
         .flatten()
@@ -158,7 +179,7 @@ pub fn physics(obs: &Observation, seat: usize, with_frontier: bool) -> Physics {
         });
         (bonus, first.map_or(0, |index| nobles[index].points), next)
     });
-    let mut plans = Vec::with_capacity(candidates.len() * candidates.len());
+    let mut second_legs: [Option<SecondLegs>; COLORS] = [None; COLORS];
     for first in candidates.iter().filter(|card| card.turns.is_some()) {
         let card = &obs.catalog.cards[first.id];
         let turns = first.turns.unwrap();
@@ -178,9 +199,28 @@ pub fn physics(obs: &Observation, seat: usize, with_frontier: bool) -> Physics {
         let reserve = bank[GOLD]
             .min((RESERVE_LIMIT - slots) as i64)
             .min(sources - i64::from(first.market));
-        for second in candidates.iter().filter(|other| other.id != first.id) {
-            let second = &obs.catalog.cards[second.id];
-            if let Some(next) = second_leg(second, bonus, &held, &bank, reserve) {
+        // After the bonus, the remaining hand and bank only depend on spent
+        // tokens. Equal first-leg resources share all second-leg estimates.
+        let cached = &mut second_legs[card.color];
+        if cached.as_ref().is_none_or(|(last_spent, last_reserve, _)| {
+            *last_spent != spent || *last_reserve != reserve
+        }) {
+            let mut times = [None; CANDIDATES];
+            for (time, candidate) in times.iter_mut().zip(&candidates) {
+                *time = second_leg(
+                    &obs.catalog.cards[candidate.id],
+                    bonus,
+                    &held,
+                    &bank,
+                    reserve,
+                );
+            }
+            *cached = Some((spent, reserve, times));
+        }
+        let (_, _, times) = cached.as_ref().unwrap();
+        for (candidate, next) in candidates.iter().zip(times) {
+            if let Some(next) = next.filter(|_| candidate.id != first.id) {
+                let second = &obs.catalog.cards[candidate.id];
                 plans.push(Plan {
                     turns: turns + next,
                     points: points + second.points + next_gains[second.color],
@@ -220,8 +260,9 @@ pub fn physics(obs: &Observation, seat: usize, with_frontier: bool) -> Physics {
             base
         })
     };
-    let mut frontier = vec![(0, 0)];
+    let mut frontier = Vec::new();
     if with_frontier {
+        frontier.push((0, 0));
         let size = plans
             .iter()
             .map(|plan| plan.turns)
@@ -229,7 +270,7 @@ pub fn physics(obs: &Observation, seat: usize, with_frontier: bool) -> Physics {
             .unwrap_or_default() as usize
             + 1;
         let mut by_turn = vec![0; size];
-        for plan in plans {
+        for plan in &*plans {
             by_turn[plan.turns as usize] = by_turn[plan.turns as usize].max(plan.points);
         }
         for (turn, points) in by_turn.into_iter().enumerate() {

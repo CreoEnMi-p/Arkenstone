@@ -6,7 +6,7 @@ from random import Random
 
 import pytest
 
-from engine import Action, Catalog, Rules, WorldState
+from engine import Action, Card, Catalog, Rules, WorldState
 from engine.native import NativeBackend, load_native
 
 
@@ -83,6 +83,7 @@ def test_native_500_features_and_conditional_samples(native, catalogs):
     torch = pytest.importorskip("torch")
     from features.entities import extract_features
     from nn.encoding import encode_observation
+    from search.endgame import private_finish_cards
 
     rng = Random(155213)
     count = 500 // len(catalogs)
@@ -97,6 +98,15 @@ def test_native_500_features_and_conditional_samples(native, catalogs):
                 world = WorldState.new(catalog, seed=rng.getrandbits(64))
             obs, mask = world.get_observation(world.active_player), world.legal_mask()
             held = backend.pack(obs)
+            active = obs.players[obs.viewer]
+            visible = [card for card in obs.market if card is not None]
+            visible.extend(reserve.card for reserve in active.reserves)
+            points = max((card.points for card in visible), default=0)
+            nobles = max((noble.points for noble in obs.nobles if noble is not None), default=0)
+            assert held.proven_win_candidate() == bool(
+                active.score + points + nobles >= obs.rules.target_points or private_finish_cards(obs)
+            )
+            assert held.target_points == obs.rules.target_points
             packed.append(held)
             masks.append(mask)
             py_features = extract_features(obs)
@@ -168,6 +178,16 @@ def test_native_search_matches_python_batches_and_ignores_real_hidden_assignment
     expected = gumbel_search_batch(python_requests, neural)
     telemetry = Counter()
     actual = native_search_batch(backend, [backend.pack(r.observation) for r in requests], requests, neural, telemetry)
+    buffered = [replace(r, rng=Random(seed)) for r, seed in zip(requests, (43, 43, 88), strict=True)]
+    double = native_search_batch(backend, [backend.pack(r.observation) for r in buffered], buffered,
+                                neural, double_buffer=True)
+    for result, single in zip(double, actual, strict=True):
+        assert (result.action, result.visits, result.max_depth, result.mean_depth) == (
+            single.action, single.visits, single.max_depth, single.mean_depth,
+        )
+        assert result.probabilities == pytest.approx(single.probabilities, abs=1e-5)
+        assert result.value == pytest.approx(single.value, abs=1e-6)
+    assert [r.rng.getstate() for r in buffered] == [r.rng.getstate() for r in requests]
     assert actual[0] == actual[1] and telemetry["max_leaf_batch"] > 1
     for result, reference, native_request, python_request in zip(actual, expected, requests, python_requests, strict=True):
         assert (result.action, result.visits, result.max_depth, result.mean_depth) == (
@@ -176,6 +196,19 @@ def test_native_search_matches_python_batches_and_ignores_real_hidden_assignment
         assert result.probabilities == pytest.approx(reference.probabilities, abs=1e-5)
         assert result.value == pytest.approx(reference.value, abs=1e-6)
         assert native_request.rng.getstate() == python_request.rng.getstate()
+
+
+def test_native_determination_spills_for_large_custom_catalogs(native):
+    catalog = Catalog(tuple(Card(index, 1, 1, index % 5, (1,) * 5) for index in range(140)), ())
+    backend = NativeBackend(native, catalog)
+    game = WorldState.new(catalog, seed=31)
+    game.step(Action.RESERVE_DECK)
+    observation = game.get_observation(game.active_player)
+    expected = WorldState.sample(observation, Random(47))
+    actual = backend.sample(observation, Random(47))
+    assert actual.inventory_is_valid()
+    for index in range(2):
+        assert actual.get_observation(index) == expected.get_observation(index)
 
 
 def test_native_paired_eval_preserves_seeded_seat_and_score_results(native, catalog):
@@ -195,7 +228,7 @@ def test_cuda_leaf_graph_matches_eager_on_padded_and_reused_batches(native, cata
         pytest.skip("CUDA BF16 unavailable")
     from agents.neural import NeuralAgent
     from nn.models import ModelConfig, build_model
-    from search.gumbel_native import NativeLeafEvaluator
+    from nn.native_inference import NativeEvaluator
 
     torch.manual_seed(7)
     backend = NativeBackend(native, catalog)
@@ -204,9 +237,73 @@ def test_cuda_leaf_graph_matches_eager_on_padded_and_reused_batches(native, cata
                                    True)
     model = build_model(ModelConfig(d_model=32, n_layers=1)).cuda()
     agent = NeuralAgent(model, amp=True)
-    graph = NativeLeafEvaluator(agent)
+    graph = NativeEvaluator(agent)
     for rows in (slice(0, 3), slice(1, 5), slice(2, 5), slice(0, 6)):
         target = agent.predict_batch(torch.from_numpy(tokens[rows]), torch.from_numpy(masks[rows]))
         logits, values = graph.predict(tokens[rows], masks[rows])
         np.testing.assert_allclose(logits, target.logits.cpu().numpy(), rtol=0, atol=1e-5)
         np.testing.assert_allclose(values, target.value.cpu().numpy(), rtol=0, atol=1e-5)
+
+    # Force different data into the ignored fourth slot of the same capture.
+    graph.predict_root(tokens[:4], masks[:4])
+    first = tuple(head.clone() for head in graph.predict_root(tokens[:3], masks[:3]))
+    graph.predict_root(tokens[[0, 1, 2, 5]], masks[[0, 1, 2, 5]])
+    second = graph.predict_root(tokens[:3], masks[:3])
+    eager = agent.predict_batch(torch.from_numpy(tokens[:3]), torch.from_numpy(masks[:3]))
+    for left, right, reference in zip(first, second, eager, strict=True):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+        torch.testing.assert_close(left, reference.cpu(), rtol=0, atol=1e-5)
+    with torch.no_grad():
+        model.outcomes.value_head.bias.add_(0.5)
+    changed = graph.predict_root(tokens[:3], masks[:3]).value
+    eager_value = agent.predict_batch(torch.from_numpy(tokens[:3]), torch.from_numpy(masks[:3])).value.cpu()
+    assert not torch.equal(first[1], changed)
+    torch.testing.assert_close(changed, eager_value, rtol=0, atol=1e-5)
+
+    from search.gumbel import SearchConfig, SearchRequest
+    from search.gumbel_native import native_search_batch
+
+    worlds = worlds[:4]
+    positions = [world.position() for world in worlds]
+    roots = graph.predict_root(tokens[:4], masks[:4])
+    decisions = [agent.describe(type(roots)(*(head[i:i + 1] for head in roots)), 15) for i in range(4)]
+
+    def requests():
+        return [SearchRequest(world.get_observation(0), world.legal_mask(), decision, Random(i),
+                              SearchConfig(128 if i % 2 == 0 else 16, gumbel_scale=1))
+                for i, (world, decision) in enumerate(zip(worlds, decisions, strict=True))]
+
+    single, double = requests(), requests()
+    baseline = native_search_batch(backend, positions, single, agent, evaluator=graph)
+    pipelined = native_search_batch(backend, positions, double, agent, evaluator=graph, double_buffer=True)
+    for a, b, left, right in zip(baseline, pipelined, single, double, strict=True):
+        assert (a.action, a.visits, a.max_depth, a.mean_depth) == (b.action, b.visits, b.max_depth, b.mean_depth)
+        assert a.probabilities == pytest.approx(b.probabilities, abs=1e-5)
+        assert a.value == pytest.approx(b.value, abs=1e-6)
+        assert left.rng.getstate() == right.rng.getstate()
+
+
+def test_double_buffer_preserves_collection_and_replay_order(native, catalog):
+    torch = pytest.importorskip("torch")
+    from dataclasses import fields
+    from nn.models import ModelConfig, build_model
+    from train import gumbel_az
+    from train.parallel import NativeGames
+
+    torch.manual_seed(71)
+    torch.set_num_threads(1)
+    model = build_model(ModelConfig("mlp", hidden=16))
+    backend = NativeBackend(native, catalog)
+    args, search = gumbel_az._parse(["--smoke", "--output-dir", "unused", "--profile"])[1:]
+    with NativeGames(backend, 4, physics=False) as pool:
+        left, first = gumbel_az._collect(pool, model, args, search, Random(572))
+        args.double_buffer = True
+        right, second = gumbel_az._collect(pool, model, args, search, Random(572))
+
+    assert first["simulations"] == second["simulations"]
+    assert first["actor_observations_unpacked"] < first["positions"]
+    for (a, policy_a, mask_a), (b, policy_b, mask_b) in zip(left, right, strict=True):
+        for field in fields(a):
+            torch.testing.assert_close(getattr(a, field.name), getattr(b, field.name), rtol=0, atol=0)
+        torch.testing.assert_close(policy_a, policy_b, rtol=0, atol=1e-5)
+        assert torch.equal(mask_a, mask_b)

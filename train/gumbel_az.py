@@ -21,9 +21,10 @@ from engine.catalog_cli import load_catalog
 from engine.native import NativeBackend, add_backend_arg, load_native
 from nn.checkpoints import load_checkpoint, save_checkpoint
 from nn.models import ModelConfig, Prediction, build_model
+from nn.native_inference import NativeEvaluator, measured
 from search.endgame import private_finish_cards, solve_endgame
 from search.gumbel import SearchConfig, SearchRequest, gumbel_search_batch
-from search.gumbel_native import NativeLeafEvaluator, native_search_batch
+from search.gumbel_native import NativeSearchRequest, native_search_batch
 
 from .common import (add_model_args, add_runtime_args, argument_metadata, auxiliary_losses,
                      configure_runtime, model_config, write_json)
@@ -33,6 +34,11 @@ from .replay import ReplayCredit, ReplayRing
 
 
 def _proven_action(request: Request) -> int | None:
+    if request.native_position is not None:
+        if not request.native_position.proven_win_candidate():
+            return None
+        tactic = solve_endgame(request.observation, request.mask, proven_only=True)
+        return tactic.action if tactic is not None else None
     obs = request.observation
     player = obs.players[obs.viewer]
     cards = [card for card in obs.market if card is not None]
@@ -45,7 +51,8 @@ def _proven_action(request: Request) -> int | None:
     return None
 
 
-def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=True, backend=None, evaluator=None):
+def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=True, backend=None, evaluator=None,
+            double_buffer=False):
     decisions = {}
     pending = {}
     for index, request in enumerate(requests):
@@ -57,23 +64,28 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
             decisions[index] = (action, tuple(float(action == a) for a in range(ACTION_COUNT)))
     if pending:
         group = list(pending.values())
-        positions = [request.native_position for request in group]
-        if encoded:
+        if backend is not None:
+            positions = [request.native_position for request in group]
+            inputs = (batch_inputs(group) if encoded else
+                      backend.encode(positions, [r.mask for r in group], agent.model.config.physics_enabled))
+            prediction = measured(backend.profile, "root_inference_wall", evaluator.predict_root, *inputs)
+        elif encoded:
             prediction = agent.predict_batch(*batch_inputs(group))
-        elif backend is not None:
-            tokens, masks = backend.encode(positions, [r.mask for r in group], agent.model.config.physics_enabled)
-            prediction = agent.predict_batch(torch.from_numpy(tokens), torch.from_numpy(masks))
         else:
             prediction = agent.predict_observations([(r.observation, r.mask) for r in group])
         prediction = Prediction(*(value.float().cpu() for value in prediction))
         telemetry.update(root_batches=1, root_rows=len(group))
         searches = []
         for row, (index, request) in enumerate(pending.items()):
-            policy = agent.describe(Prediction(*(value[row:row + 1] for value in prediction)),
-                                    request.observation.rules.target_points)
-            searches.append(SearchRequest(request.observation, request.mask, policy, rngs[index], configs[index]))
+            prediction_row = Prediction(*(value[row:row + 1] for value in prediction))
+            profile = backend.profile if backend is not None else None
+            policy = measured(profile, "root_describe_wall", agent.describe, prediction_row, request.target_points)
+            search = (SearchRequest(request.observation, request.mask, policy, rngs[index], configs[index])
+                      if backend is None else NativeSearchRequest(request.mask, policy, rngs[index], configs[index]))
+            searches.append(search)
         results = (gumbel_search_batch(searches, agent, telemetry) if backend is None else
-                   native_search_batch(backend, positions, searches, agent, telemetry, evaluator=evaluator))
+                   native_search_batch(backend, positions, searches, agent, telemetry, evaluator=evaluator,
+                                       double_buffer=double_buffer))
         for index, search, result in zip(pending, searches, results, strict=True):
             decisions[index] = (result.action, result.probabilities)
             telemetry["simulations"] += search.config.simulations
@@ -82,9 +94,12 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
     return [decisions[index] for index in range(len(requests))]
 
 
-def _collect(pool, model, args, search, rng):
+def _collect(pool, model, args, search, rng, *, evaluator=None):
     agent = NeuralAgent(model, amp=args.amp)
-    evaluator = NativeLeafEvaluator(agent) if pool.backend is not None else None
+    if evaluator is None and pool.backend is not None:
+        profile = Counter() if args.profile else None
+        evaluator = NativeEvaluator(agent, profile=profile)
+    profile = evaluator.profile if evaluator is not None else None
     specs = [GameSpec(index, rng.getrandbits(64), index % 2, "self", rng.getrandbits(64), rng.getrandbits(64))
              for index in range(args.games_per_wave)]
     frames = {spec.index: [] for spec in specs}
@@ -97,7 +112,8 @@ def _collect(pool, model, args, search, rng):
         rngs = [generators[(r.spec.index, r.seat)] for r in requests]
         deep = [local.random() < args.deep_fraction for local in rngs]
         decisions = _decide(requests, agent, [search if flag else quick for flag in deep], rngs, telemetry,
-                            endgame=args.endgame, backend=pool.backend, evaluator=evaluator)
+                            endgame=args.endgame, backend=pool.backend, evaluator=evaluator,
+                            double_buffer=args.double_buffer)
         actions = []
         for request, (action, policy), flag in zip(requests, decisions, deep, strict=True):
             frame = Frame(torch.from_numpy(request.tokens), torch.from_numpy(request.legal), action,
@@ -107,7 +123,13 @@ def _collect(pool, model, args, search, rng):
         return actions
 
     start = perf_counter()
-    games = pool.play(specs, choose)
+    if pool.backend is not None:
+        pool.backend.profile = profile
+    try:
+        games = pool.play(specs, choose)
+    finally:
+        if pool.backend is not None:
+            pool.backend.profile = None
     elapsed = perf_counter() - start
     episodes = []
     for game in games:
@@ -122,6 +144,8 @@ def _collect(pool, model, args, search, rng):
     return episodes, {
         "games": len(games), "positions": positions, "seconds": elapsed,
         "games_per_second": len(games) / elapsed, "positions_per_second": positions / elapsed,
+        "simulations_per_second": telemetry["simulations"] / elapsed,
+        "simulations": telemetry["simulations"],
         "deep_fraction": sum(mask.sum().item() for _, _, mask in episodes) / positions,
         "mean_root_batch": telemetry["root_rows"] / max(1, telemetry["root_batches"]),
         "mean_leaf_batch": telemetry["leaf_rows"] / max(1, telemetry["leaf_batches"]),
@@ -130,6 +154,8 @@ def _collect(pool, model, args, search, rng):
                                 max(1, telemetry["leaf_batches"]),
         "max_inference_batch": telemetry["max_inference_batch"] or telemetry["max_leaf_batch"],
         "mean_depth": telemetry["depth_sum"] / max(1, telemetry["simulations"]),
+        **({"profile_ns": {name: value for name, value in profile.items() if name != "unpack_count"},
+            "actor_observations_unpacked": profile["unpack_count"]} if profile is not None else {}),
     }
 
 
@@ -164,7 +190,7 @@ def _update(model, replay, optimizer, scheduler, args, device, steps):
 
 def _evaluate(pool, model, reference, args, search, seed):
     agent, snapshot = NeuralAgent(model, amp=args.amp), NeuralAgent(reference, amp=args.amp)
-    evaluators = {scorer: NativeLeafEvaluator(scorer) for scorer in (agent, snapshot)} if pool.backend is not None else {}
+    evaluators = {scorer: NativeEvaluator(scorer) for scorer in (agent, snapshot)} if pool.backend is not None else {}
     config = replace(search, simulations=args.eval_simulations, gumbel_scale=0)
     rng = Random(seed)
     boards = [(rng.getrandbits(64), rng.getrandbits(64), rng.getrandbits(64))
@@ -184,7 +210,8 @@ def _evaluate(pool, model, reference, args, search, seed):
                 encoded = scorer.model.config.physics_enabled == model.config.physics_enabled
                 decisions = _decide(group, scorer, [config] * len(group),
                                     [generators[(r.spec.index, role)] for r in group], telemetry, encoded=encoded,
-                                    endgame=args.endgame, backend=pool.backend, evaluator=evaluators.get(scorer))
+                                    endgame=args.endgame, backend=pool.backend, evaluator=evaluators.get(scorer),
+                                    double_buffer=args.double_buffer)
                 actions.update((r.spec.index, decision[0]) for r, decision in zip(group, decisions, strict=True))
             return [actions[request.spec.index] for request in requests]
 
@@ -227,6 +254,9 @@ def _parse(argv):
     add_runtime_args(parser)
     add_model_args(parser)
     add_backend_arg(parser)
+    parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=False,
+                        help="Overlap alternate native search waves with CUDA inference")
+    parser.add_argument("--profile", action="store_true", help="Record native CPU and CUDA stage timings")
     initialization = parser.add_mutually_exclusive_group()
     initialization.add_argument("--checkpoint", type=Path, help="Initialize from existing BC, PPO or AZ weights")
     initialization.add_argument("--resume", type=Path, help="Continue a previous Gumbel-AZ last.pt")
@@ -271,6 +301,8 @@ def _parse(argv):
         parser.error("training, evaluation and search counts must be positive")
     if args.warmup_games < 0 or not 0 <= args.warmup_steps < args.decay_steps:
         parser.error("invalid warmup or cosine schedule")
+    if args.rust_threads is not None and args.rust_threads < 1:
+        parser.error("--rust-threads must be positive")
     if not all(isfinite(number) and number > 0 for number in (args.lr, args.replay_ratio)):
         parser.error("learning rate and replay ratio must be finite and positive")
     if not 0 <= args.deep_fraction <= 1 or args.deep_simulations < args.fast_simulations:
@@ -339,6 +371,9 @@ def main(argv: list[str] | None = None) -> None:
 
     metadata = argument_metadata(args, source, device)
     metadata["backend"] = "rust" if native is not None else "python"
+    backend = NativeBackend(native, catalog, args.rust_threads) if native is not None else None
+    if backend is not None:
+        metadata["rust_threads"] = native.rust_threads()
     if args.replay_mmap is not None:
         args.replay_mmap.mkdir(parents=True, exist_ok=True)
     replay_dir = TemporaryDirectory(dir=args.replay_mmap) if args.replay_mmap is not None else None
@@ -346,7 +381,7 @@ def main(argv: list[str] | None = None) -> None:
     credit = ReplayCredit(args.replay_ratio, args.batch_size, balance)
     fresh_games = 0
     workers = min(args.num_workers, max(args.games_per_wave, args.eval_games))
-    pool = (NativeGames(NativeBackend(native, catalog), workers, physics=model.config.physics_enabled)
+    pool = (NativeGames(backend, workers, physics=model.config.physics_enabled)
             if native is not None else ParallelGames(catalog, workers, physics=model.config.physics_enabled,
                                                        include_observations=True))
     try:

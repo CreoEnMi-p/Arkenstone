@@ -1,81 +1,64 @@
-"""Exchange one contiguous leaf batch per native search wave."""
+"""Bridge native Gumbel waves to a single GPU owner."""
 
 from dataclasses import dataclass
+from random import Random
 
-import torch
+from agents.neural import NeuralDecision
+from engine import LegalMask
+from nn.native_inference import NativeEvaluator, measured
 
-from engine import ACTION_COUNT
-
-from .gumbel import SearchResult
-
-
-@dataclass
-class _CapturedLeaves:
-    graph: torch.cuda.CUDAGraph
-    tokens: torch.Tensor
-    masks: torch.Tensor
-    host_tokens: torch.Tensor
-    host_masks: torch.Tensor
-    output: torch.Tensor
+from .gumbel import SearchConfig, SearchResult
 
 
-class NativeLeafEvaluator:
-    """Reuse the GPU launch sequence while the rollout weights are frozen."""
-
-    def __init__(self, agent):
-        self.agent = agent
-        self._use_graph = agent.device.type == "cuda" and agent.amp
-        self._captured = {}
-
-    def batch_width(self, count):
-        return 1 << (count - 1).bit_length() if self._use_graph else count
-
-    def _capture(self, tokens, masks, width):
-        device = self.agent.device
-        # Repeat one valid position in padding slots to keep attention well-defined.
-        static_tokens = tokens[:1].to(device).repeat(width, 1, 1)
-        static_masks = masks[:1].to(device).repeat(width, 1)
-        host_tokens = torch.empty(static_tokens.shape, dtype=tokens.dtype, pin_memory=True)
-        host_masks = torch.empty(static_masks.shape, dtype=masks.dtype, pin_memory=True)
-        current = torch.cuda.current_stream(device)
-        warmup = torch.cuda.Stream(device)
-        warmup.wait_stream(current)
-        with torch.cuda.stream(warmup), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-            for _ in range(3):
-                self.agent.model(static_tokens, static_masks)
-        current.wait_stream(warmup)
-
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph), torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-            prediction = self.agent.model(static_tokens, static_masks)
-            output = torch.cat((prediction.logits.flatten(), prediction.value))
-        return _CapturedLeaves(graph, static_tokens, static_masks, host_tokens, host_masks, output)
-
-    @torch.inference_mode()
-    def predict(self, tokens, masks):
-        tokens, masks = torch.from_numpy(tokens), torch.from_numpy(masks)
-        if not self._use_graph:
-            prediction = self.agent.predict_batch(tokens, masks)
-            return (prediction.logits.float().cpu().contiguous().numpy(),
-                    prediction.value.float().cpu().contiguous().numpy())
-
-        count = len(tokens)
-        width = self.batch_width(count)
-        capture = self._captured.get(width)
-        with torch.cuda.device(self.agent.device):
-            if capture is None:
-                capture = self._captured[width] = self._capture(tokens, masks, width)
-            capture.host_tokens[:count].copy_(tokens)
-            capture.host_masks[:count].copy_(masks)
-            capture.tokens[:count].copy_(capture.host_tokens[:count], non_blocking=True)
-            capture.masks[:count].copy_(capture.host_masks[:count], non_blocking=True)
-            capture.graph.replay()
-            result = capture.output.cpu().numpy()
-        # Only real leaf rows are returned to the Rust search.
-        return result[:count * ACTION_COUNT].reshape(count, ACTION_COUNT), result[width * ACTION_COUNT:][:count]
+@dataclass(frozen=True)
+class NativeSearchRequest:
+    mask: LegalMask
+    policy: NeuralDecision
+    rng: Random
+    config: SearchConfig
 
 
-def native_search_batch(backend, positions, requests, agent, telemetry=None, *, evaluator=None):
+def _run_waves(searches, scorer, telemetry, profile, double_buffer):
+    active = list(range(len(searches)))
+
+    def prepare(lane):
+        return measured(profile, "native_prepare_wall", searches[lane].next_batch)
+
+    def submit(lane, result, count):
+        measured(profile, "ffi_submit_wall", searches[lane].submit, *result)
+        if telemetry is not None:
+            width = scorer.batch_width(count)
+            telemetry.update(leaf_batches=1, leaf_rows=count, inference_rows=width)
+            telemetry["max_leaf_batch"] = max(telemetry["max_leaf_batch"], count)
+            telemetry["max_inference_batch"] = max(telemetry["max_inference_batch"], width)
+
+    # Both execution orders use independent roots. Between launches there is
+    # at most one GPU job in flight, whose slot is not reused until its copy completes.
+    while active:
+        lane = active[0]
+        wave = prepare(lane)
+        if wave is None:
+            active.pop(0)
+            continue
+        if not double_buffer or len(active) == 1:
+            submit(lane, scorer.launch(*wave, lane=lane).result(), len(wave[0]))
+            continue
+
+        other = active[1]
+        while wave is not None:
+            flight = scorer.launch(*wave, lane=lane)
+            try:
+                following = prepare(other)
+            finally:
+                output = flight.result()
+            submit(lane, output, len(wave[0]))
+            if following is None:
+                active = [lane]
+                break
+            lane, other, wave = other, lane, following
+
+
+def native_search_batch(backend, positions, requests, agent, telemetry=None, *, evaluator=None, double_buffer=False):
     rng_states = [request.rng.getstate() for request in requests]
     jobs = []
     for position, request, (_, random_state, _) in zip(positions, requests, rng_states, strict=True):
@@ -84,21 +67,26 @@ def native_search_batch(backend, positions, requests, agent, telemetry=None, *, 
                     config.gumbel_scale, config.q_norm == "minmax", config.turn_depth, config.c_visit, config.c_scale)
         jobs.append((position, request.mask.bits, request.policy.probabilities, request.policy.value,
                      random_state, settings))
-    search = backend.module.SearchBatch(jobs, agent.model.config.physics_enabled)
-    scorer = evaluator if evaluator is not None else NativeLeafEvaluator(agent)
-    while (batch := search.next_batch()) is not None:
-        tokens, masks = batch
-        search.submit(*scorer.predict(tokens, masks))
-        if telemetry is not None:
-            width = scorer.batch_width(len(tokens))
-            telemetry.update(leaf_batches=1, leaf_rows=len(tokens), inference_rows=width)
-            telemetry["max_leaf_batch"] = max(telemetry["max_leaf_batch"], len(tokens))
-            telemetry["max_inference_batch"] = max(telemetry["max_inference_batch"], width)
+    profile = backend.profile
+    scorer = evaluator if evaluator is not None else NativeEvaluator(agent, profile=profile)
+    scorer.refresh_weights()
+    lanes = 2 if double_buffer and scorer.independent_batches and len(jobs) > 1 else 1
+    searches = [
+        measured(profile, "ffi_init_wall", backend.module.SearchBatch,
+                 jobs[lane::lanes], agent.model.config.physics_enabled, profile is not None)
+        for lane in range(lanes)
+    ]
+    _run_waves(searches, scorer, telemetry, profile, double_buffer)
 
+    by_lane = [measured(profile, "ffi_results_wall", search.results) for search in searches]
+    if profile is not None:
+        fields = ("determination_cpu", "step_cpu", "infoset_cpu", "leaf_encoding_wall")
+        for search in searches:
+            for field, time in zip(fields, search.timings_ns(), strict=True):
+                profile[field] += time
     results = []
-    for request, (version, _, gaussian), (action, policy, value, visits, max_depth, mean_depth, advanced) in zip(
-        requests, rng_states, search.results(), strict=True,
-    ):
+    for index, (request, (version, _, gaussian)) in enumerate(zip(requests, rng_states, strict=True)):
+        action, policy, value, visits, max_depth, mean_depth, advanced = by_lane[index % lanes][index // lanes]
         request.rng.setstate((version, tuple(advanced), gaussian))
         results.append(SearchResult(action, tuple(policy), value, tuple(visits), max_depth, mean_depth))
     return results
