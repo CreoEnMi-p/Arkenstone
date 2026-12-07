@@ -27,6 +27,12 @@ def test_minimum_purchase_turns(cost, discounts, held, bank, wild, reserves, exp
     ) == expected
 
 
+def test_stock_matching_double_thresholds_preserves_collection_turns():
+    rules = CollectionRules(hand_limit=10, distinct_limit=3, double_min_stock=4)
+    turns = [minimum_purchase_turns((4,), (0,), (0,), (stock,), wild=0, rules=rules) for stock in (5, 6, 20)]
+    assert turns == [4, 3, 3]
+
+
 def _exhaustive_turns(cost, held, bank, wild, reserves, rules):
     """Independent breadth-first oracle that enumerates actual takes and returns."""
     color_count = len(held)
