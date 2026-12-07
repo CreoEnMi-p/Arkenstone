@@ -5,7 +5,7 @@ from collections import Counter, deque
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
-from math import cos, pi
+from math import cos, isfinite, pi
 from pathlib import Path
 from random import Random
 from time import perf_counter
@@ -168,10 +168,10 @@ def _update(model, optimizer, steps: list[RolloutStep], args, device: torch.devi
 
 def _matchups(catalog: Catalog, model: ActorCritic, historical: ActorCritic, args) -> dict:
     def contender(seed: int) -> NeuralAgent:
-        return NeuralAgent(model, temperature=1.0, seed=seed, amp=args.amp)
+        return NeuralAgent(model, temperature=args.eval_temperature, seed=seed, amp=args.amp)
 
     def history(seed: int) -> NeuralAgent:
-        return NeuralAgent(historical, temperature=1.0, seed=seed, amp=args.amp)
+        return NeuralAgent(historical, temperature=args.eval_temperature, seed=seed, amp=args.amp)
 
     return {
         "greedy": quick_eval(catalog, args.eval_games, args.seed + 1, contender=contender,
@@ -217,6 +217,7 @@ def _parse(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argparse.Na
     parser.add_argument("--snapshot-every", type=int)
     parser.add_argument("--eval-every", type=int)
     parser.add_argument("--eval-games", type=int)
+    parser.add_argument("--eval-temperature", type=float, default=0.0)
     parser.add_argument("--num-workers", type=int, default=1)
     parser.add_argument("--critic-warmup-updates", type=int, default=0)
     parser.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant")
@@ -235,6 +236,8 @@ def _parse(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argparse.Na
         parser.error("gamma and gae-lambda must be in [0, 1] and clip must be in (0, 1)")
     if not (0 <= args.greedy_prob <= 1 and 0 <= args.history_prob <= 1 - args.greedy_prob):
         parser.error("opponent probabilities must be nonnegative and sum to at most one")
+    if not isfinite(args.eval_temperature) or args.eval_temperature < 0:
+        parser.error("eval temperature must be finite and nonnegative")
     if args.num_workers < 1 or not 0 <= args.critic_warmup_updates <= args.updates or (args.target_kl is not None and not args.target_kl > 0):
         parser.error("use a positive worker count and KL threshold, and warmup within the update budget")
     return parser, args

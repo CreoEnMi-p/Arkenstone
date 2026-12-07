@@ -48,7 +48,7 @@ python -m train.ppo --checkpoint results/run/bc.pt --output-dir results/run
 python -m eval.quick_eval --agent-a entity_attention --checkpoint-a results/run/best.pt --agent-b greedy --temperature 1 --games 20 --output results/run/eval.json
 ```
 
-BC 由带探索噪声的 Greedy 行走，由干净 Greedy 标注，按整局划分训练集和验证集。PPO 轮换训练座次，对手从当前策略镜像、历史快照和 Greedy 中采样，评测曲线记录对 Greedy 和历史快照的结果。训练内评测沿用温度 `1` 的策略分布。`NeuralAgent.decide()` 可返回动作概率、熵、价值、双方期限概率及终局分差估计。
+BC 由带探索噪声的 Greedy 行走，由干净 Greedy 标注，按整局划分训练集和验证集。PPO 轮换训练座次，对手从当前策略镜像、历史快照和 Greedy 中采样，评测曲线记录对 Greedy 和历史快照的结果。训练内评测和 `best.pt` 默认按温度 `0` 选模，可用 `--eval-temperature` 调整。`NeuralAgent.decide()` 可返回动作概率、熵、价值、双方期限概率及终局分差估计。
 
 期限以双方各自完成的玩家回合计算，支付、弃置和贵族选择沿用当前回合。已观察到首次达标时，五个期限的标签均已知。玩家在终局时仍未达标，超出其已观察回合的期限标为截尾，从 BCE 损失中屏蔽。
 
@@ -63,7 +63,9 @@ python -m train.distill --checkpoint results/mid-ea/best.pt --num-workers 4 --si
 python -m eval.quick_eval --agent-a hybrid --checkpoint-a results/mid-ea/best.pt --agent-b greedy --hybrid-mode gated --simulations 16 --games 8 --output results/hybrid-eval.json
 ```
 
-混合代理的消融模式为 `system1`、`endgame`、`gated` 和 `always`。用 `--no-endgame` 单独关闭残局判定，`--gate-*` 参数配置触发阈值。先手算杀会检查对方最后一回合的合法得分上界，覆盖所有可能的市场补牌与暗留身份。后手准备通过保留牌在下一回合获胜时，弃置和贵族选择会重新验证剩余走法。预留和取宝石拦截考虑可见得分威胁与当前资源，取宝石只影响需要先拿筹码再购买的路线。Gumbel 搜索从当前玩家观测独立采样每条路径，逐轮淘汰根动作，每层批量评估模拟的下一步或叶节点。
+混合代理的消融模式为 `system1`、`endgame`、`gated` 和 `always`。用 `--no-endgame` 单独关闭残局判定，`--gate-*` 参数配置触发阈值。先手算杀会检查对方最后一回合的合法得分上界，覆盖所有可能的市场补牌与暗留身份。后手准备通过保留牌在下一回合获胜时，弃置和贵族选择会重新验证剩余走法。预留和取宝石拦截考虑可见得分威胁与当前资源，取宝石只影响需要先拿筹码再购买的路线。Gumbel-MCTS 为每条路径独立采样，根部逐轮淘汰候选，内部用 PUCT 比较反制，并按实际行动者回传价值。同一轮分批展开和评估新叶，根部从访问次数最多的幸存动作中选着。
+
+评测 `--gumbel-scale` 默认 `0`，蒸馏默认 `1`。两个入口都接受 `--value-weight` 调整根部 Q 权重，以及 `--q-norm minmax` 对 Completed-Q 做归一化。蒸馏损失中的价值权重用 `--value-loss-weight` 设置，默认 `0.5`。
 
 评测报告记录两方的单步平均和 P95 决策耗时。对混合代理，`system2_trigger_rate` 统计执行残局判定或 Gumbel 搜索的微步比例，`endgame_trigger_rate`、`endgame_override_rate` 和 `gumbel_trigger_rate` 分别记录残局判定、残局改着和实际搜索。`game_telemetry` 保留逐局计数。
 

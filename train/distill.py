@@ -26,7 +26,8 @@ def _collect(catalog, model, args):
     rng = Random(args.seed)
     specs = [GameSpec(index, rng.getrandbits(64), index % 2, "teacher", rng.getrandbits(64), rng.getrandbits(64))
              for index in range(args.games)]
-    search = SearchConfig(args.simulations, args.search_depth)
+    search = SearchConfig(args.simulations, args.search_depth, value_weight=args.value_weight,
+                          gumbel_scale=args.gumbel_scale, q_norm=args.q_norm)
     teachers = {(spec.index, seat): HybridAgent(
         NeuralAgent(model, temperature=1, seed=seed, amp=args.amp),
         seed=seed, mode=args.teacher_mode, endgame=args.endgame, search=search,
@@ -83,7 +84,7 @@ def _learn(model, data, priors, targets, args, device, optimizer) -> dict:
         policy_loss = -(target * log_probs).sum(dim=-1).mean()
         value_loss = F.mse_loss(prediction.value, targets[indices].to(device))
         horizon, score = auxiliary_losses(prediction, batch)
-        loss = policy_loss + args.value_weight * value_loss + args.horizon_weight * horizon + args.score_weight * score
+        loss = policy_loss + args.value_loss_weight * value_loss + args.horizon_weight * horizon + args.score_weight * score
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
@@ -102,13 +103,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--simulations", type=int)
     parser.add_argument("--search-depth", type=int)
+    parser.add_argument("--gumbel-scale", type=float, default=1.0)
+    parser.add_argument("--value-weight", type=float, default=1.0)
+    parser.add_argument("--q-norm", choices=("none", "minmax"), default="none")
     parser.add_argument("--num-workers", type=int, default=2)
     parser.add_argument("--teacher-mode", choices=("gated", "always"), default="always")
     parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--search-value-weight", type=float, default=0.5)
-    parser.add_argument("--value-weight", type=float, default=0.5)
+    parser.add_argument("--value-loss-weight", type=float, default=0.5)
     parser.add_argument("--horizon-weight", type=float, default=0.25)
     parser.add_argument("--score-weight", type=float, default=0.075)
     args = parser.parse_args(argv)

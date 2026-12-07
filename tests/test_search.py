@@ -1,4 +1,5 @@
 from dataclasses import replace
+from math import isfinite
 from random import Random
 
 import pytest
@@ -7,10 +8,11 @@ torch = pytest.importorskip("torch")
 
 from agents.hybrid import HybridAgent
 from agents.neural import NeuralAgent, NeuralDecision
-from engine import ACTION_COUNT, Action, Card, Catalog, Noble, Phase, WorldState
+from engine import ACTION_COUNT, Action, Card, Catalog, LegalMask, Noble, Phase, Rules, WorldState
 from engine.actions import TAKE_SETS
 from engine.state import ReservedCard
-from nn.models import ModelConfig, build_model
+from nn.models import ModelConfig, Prediction, build_model
+import search.gumbel as mcts
 from search.endgame import solve_endgame
 from search.gate import GateConfig, trigger_reasons
 from search.gumbel import SearchConfig, gumbel_search
@@ -186,16 +188,24 @@ def test_search_uses_exact_budget_and_legal_distribution(catalog, simulations, m
     mask, obs = world.legal_mask(), world.get_observation(0)
     neural = _agent()
     orders = set()
+    batch_sizes = []
     original = WorldState.sample
+    predict = neural.predict_observations
 
     def sample(observation, rng):
         sampled = original(observation, rng)
         orders.add(tuple(card.id for card in sampled.decks[0]))
         return sampled
 
+    def count_leaves(leaves):
+        batch_sizes.append(len(leaves))
+        return predict(leaves)
+
     monkeypatch.setattr(WorldState, "sample", sample)
+    monkeypatch.setattr(neural, "predict_observations", count_leaves)
     result = gumbel_search(obs, mask, neural.decide(obs, mask), neural, Random(41), SearchConfig(simulations))
     assert mask[result.action] and sum(result.visits) == simulations and len(orders) > 1
+    assert max(batch_sizes) > 1
     assert sum(result.probabilities) == pytest.approx(1.0)
     assert all(result.probabilities[i] == result.visits[i] == 0 for i in range(ACTION_COUNT) if not mask[i])
 
@@ -216,3 +226,105 @@ def test_batch_predictions_match_single_rows_and_gate_can_skip(catalog):
     assert trigger_reasons(obs, mask, confident, GateConfig()) == ()
     pressured = replace(confident, horizon_probabilities=((0,) * 5, (0.9,) * 5))
     assert trigger_reasons(obs, mask, pressured, GateConfig()) == ("opponent_threat",)
+
+
+def _root_policy(actions, weights, value=0.0):
+    priors = dict(zip(actions, weights))
+    return NeuralDecision(actions[0], tuple(priors.get(a, 0.0) for a in range(ACTION_COUNT)),
+                          0.0, value, ((0.0,) * 5,) * 2, 0.0)
+
+
+def test_tree_expands_different_opponent_replies_and_backs_up_actor_values(monkeypatch):
+    game = WorldState.new(Catalog((_card(1, 1),), ()), rules=Rules(target_points=1), seed=0)
+    root_action = next(game.legal_mask().actions())
+    root_mask = LegalMask(1 << root_action)
+    opponent_edges = None
+    batches = []
+    run_wave = mcts._run_wave
+
+    def capture(obs, actions, agent, rng, depth, roots):
+        nonlocal opponent_edges
+        run_wave(obs, actions, agent, rng, depth, roots)
+        opponent_edges = next(iter(roots[root_action].children.values())).edges
+
+    class ReplyPolicy:
+        def predict_observations(self, leaves):
+            batches.append(len(leaves))
+            logits = torch.full((len(leaves), ACTION_COUNT), -torch.inf)
+            values = torch.empty(len(leaves))
+            for i, (obs, mask) in enumerate(leaves):
+                logits[i, next(mask.actions())] = 0.0
+                if obs.active_player == 1:
+                    logits[i, Action.BUY_MARKET] = 0.0
+                values[i] = 0.5
+            return Prediction(logits, values, torch.empty(0), torch.empty(0))
+
+    monkeypatch.setattr(mcts, "_run_wave", capture)
+    result = gumbel_search(game.get_observation(0), root_mask, _root_policy([root_action], [1.0]),
+                           ReplyPolicy(), Random(9), SearchConfig(simulations=16, depth=2))
+    buy = opponent_edges[Action.BUY_MARKET]
+    take = opponent_edges[min(opponent_edges)]
+    assert buy.visits > 0 and take.visits > 0
+    assert buy.q(0) == 1.0 and take.q(0) == -0.5
+    initial_leaf_visits = result.visits[root_action] - buy.visits - take.visits
+    assert result.value == pytest.approx((-0.5 * initial_leaf_visits - buy.visits + 0.5 * take.visits) / 16)
+    assert len(batches) >= 2
+    repeated = gumbel_search(game.get_observation(0), root_mask, _root_policy([root_action], [1.0]),
+                             ReplyPolicy(), Random(17), SearchConfig(simulations=16, depth=2))
+    assert result == repeated
+
+
+def test_value_backup_follows_the_actor_across_microsteps():
+    take, discard, reply = (mcts._Edge(pending=1) for _ in range(3))
+    mcts._Path([(0, take), (0, discard), (1, reply)], actor=0, leaf=None, terminal=1.0).backup()
+    assert [edge.q(0.0) for edge in (take, discard, reply)] == [1.0, 1.0, -1.0]
+    assert all(edge.visits == 1 and edge.pending == 0 for edge in (take, discard, reply))
+
+
+def test_zero_noise_uses_pure_prior_and_minmax_handles_equal_q(monkeypatch):
+    game = WorldState.new(Catalog((_card(1, 1),), ()), seed=3)
+    actions = list(game.legal_mask().actions())[:3]
+    mask = LegalMask(sum(1 << action for action in actions))
+    policy = _root_policy(actions, [0.6, 0.3, 0.1], value=0.25)
+
+    class NoNoise(Random):
+        def random(self):
+            pytest.fail("zero Gumbel scale must not draw a random perturbation")
+
+    def equal_values(obs, selected, agent, rng, depth, roots):
+        for action in selected:
+            roots[action].visits += 1
+            roots[action].total += 0.25
+
+    monkeypatch.setattr(mcts, "_run_wave", equal_values)
+    config = SearchConfig(simulations=16, candidates=2, q_norm="minmax")
+    first = gumbel_search(game.get_observation(0), mask, policy, None, NoNoise(1), config)
+    second = gumbel_search(game.get_observation(0), mask, policy, None, NoNoise(8), config)
+    assert first == second and first.action == actions[0]
+    assert first.visits[actions[2]] == 0
+    assert all(isfinite(probability) for probability in first.probabilities)
+    assert [first.probabilities[a] for a in actions] == pytest.approx([0.6, 0.3, 0.1])
+
+
+def test_final_selection_cannot_prefer_a_lower_visit_survivor(monkeypatch):
+    game = WorldState.new(Catalog((_card(1, 1),), ()), seed=4)
+    heavy, light = list(game.legal_mask().actions())[:2]
+    mask = LegalMask((1 << heavy) | (1 << light))
+
+    def score_paths(obs, selected, agent, rng, depth, roots):
+        for action in selected:
+            roots[action].visits += 1
+            roots[action].total += -1 if action == heavy else 1
+
+    monkeypatch.setattr(mcts, "_run_wave", score_paths)
+    result = gumbel_search(game.get_observation(0), mask, _root_policy([heavy, light], [0.55, 0.45]),
+                           None, Random(42), SearchConfig(simulations=17))
+    assert result.visits[heavy] == 9 and result.visits[light] == 8
+    assert result.action == heavy
+    assert result.probabilities[light] > result.probabilities[heavy]
+
+
+@pytest.mark.parametrize("invalid", [{"value_weight": float("inf")}, {"gumbel_scale": -1}, {"q_norm": "zscore"}])
+def test_invalid_search_configuration_is_rejected(invalid):
+    with pytest.raises(ValueError):
+        SearchConfig(**invalid)
