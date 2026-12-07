@@ -155,8 +155,10 @@ def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace
         from search.gate import GateConfig
         from search.gumbel import SearchConfig
 
-        search = SearchConfig(args.simulations, args.search_depth, value_weight=args.value_weight,
-                              gumbel_scale=args.gumbel_scale, q_norm=args.q_norm)
+        search = SearchConfig(args.simulations, args.search_depth, candidates=args.candidates,
+                              turn_depth=args.turn_depth, value_weight=args.value_weight,
+                              gumbel_scale=args.gumbel_scale, q_norm=args.q_norm,
+                              c_visit=args.c_visit, c_scale=args.c_scale)
         gate = GateConfig(args.gate_entropy, args.gate_confidence, args.gate_threat_score,
                           args.gate_threat_probability, args.gate_disagreement)
         return lambda seed: HybridAgent(NeuralAgent(model, temperature=args.temperature, seed=seed), seed=seed,
@@ -182,7 +184,11 @@ def main() -> None:
     parser.add_argument("--hybrid-mode", choices=("system1", "endgame", "gated", "always"), default="gated")
     parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--simulations", type=int, default=16)
-    parser.add_argument("--search-depth", type=int, default=3)
+    parser.add_argument("--search-depth", type=int, help="Legacy depth cap in micro-steps")
+    parser.add_argument("--turn-depth", type=int, help="Depth cap in completed player turns")
+    parser.add_argument("--candidates", type=int, help="Root width cap (default: all affordable by the budget)")
+    parser.add_argument("--c-visit", type=float, default=50.0)
+    parser.add_argument("--c-scale", type=float, default=1.0)
     parser.add_argument("--gumbel-scale", type=float, default=0.0)
     parser.add_argument("--value-weight", type=float, default=1.0)
     parser.add_argument("--q-norm", choices=("none", "minmax"), default="none")

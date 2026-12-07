@@ -63,13 +63,27 @@ python -m train.distill --checkpoint results/mid-ea/best.pt --num-workers 4 --si
 python -m eval.quick_eval --agent-a hybrid --checkpoint-a results/mid-ea/best.pt --agent-b greedy --hybrid-mode gated --simulations 16 --games 8 --output results/hybrid-eval.json
 ```
 
-混合代理的消融模式为 `system1`、`endgame`、`gated` 和 `always`。用 `--no-endgame` 单独关闭残局判定，`--gate-*` 参数配置触发阈值。先手算杀会检查对方最后一回合的合法得分上界，覆盖所有可能的市场补牌与暗留身份。后手准备通过保留牌在下一回合获胜时，弃置和贵族选择会重新验证剩余走法。预留和取宝石拦截考虑可见得分威胁与当前资源，取宝石只影响需要先拿筹码再购买的路线。Gumbel-MCTS 为每条路径独立采样，根部逐轮淘汰候选，内部用 PUCT 比较反制，并按实际行动者回传价值。同一轮分批展开和评估新叶，根部从访问次数最多的幸存动作中选着。
+混合代理的消融模式为 `system1`、`endgame`、`gated` 和 `always`。用 `--no-endgame` 单独关闭残局判定，`--gate-*` 参数配置触发阈值。先手算杀会检查对方最后一回合的合法得分上界，覆盖所有可能的市场补牌与暗留身份。后手准备通过保留牌在下一回合获胜时，弃置和贵族选择会重新验证剩余走法。预留和取宝石拦截考虑可见得分威胁与当前资源，取宝石只影响需要先拿筹码再购买的路线。
 
-评测 `--gumbel-scale` 默认 `0`，蒸馏默认 `1`。两个入口都接受 `--value-weight` 调整根部 Q 权重，以及 `--q-norm minmax` 对 Completed-Q 做归一化。蒸馏损失中的价值权重用 `--value-loss-weight` 设置，默认 `0.5`。
+Gumbel 搜索为每条路径从当前行动者观测独立采样，按实际行动者回传价值。根部用 Completed-Q 和访问相关缩放做等访问次数的顺序减半，预算充足时覆盖全部合法根动作。树默认展开到新叶或终局。评测可用 `--turn-depth` 限制完整玩家回合，或沿用 `--search-depth` 限制微步。评测支持 `--simulations`、`--candidates`、`--c-visit`、`--c-scale`，以及 `--q-norm minmax`。评测的 `--gumbel-scale` 默认 `0`，蒸馏默认 `1`。蒸馏损失中的价值权重用 `--value-loss-weight` 设置，默认 `0.5`。
 
 评测报告记录两方的单步平均和 P95 决策耗时。对混合代理，`system2_trigger_rate` 统计执行残局判定或 Gumbel 搜索的微步比例，`endgame_trigger_rate`、`endgame_override_rate` 和 `gumbel_trigger_rate` 分别记录残局判定、残局改着和实际搜索。`game_telemetry` 保留逐局计数。
 
 `--num-workers 1` 保留 PPO 的串行采样，多个环境可并行编码并由主进程按策略归组批量推理。预热期间冻结骨干与策略头，校准终局价值、期限概率和分差。KL 超过 `--target-kl` 后提前结束本次 PPO 更新。蒸馏加载 Entity-Attention 权重，拟合搜索分布与混合价值目标，并沿用终局和截尾标签，输出 `distilled.pt`。
+
+## Gumbel AlphaZero 自博弈
+
+```powershell
+python -m train.gumbel_az --smoke --output-dir results/az-smoke
+python -m train.gumbel_az --checkpoint results/run/best.pt --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts --device cuda --amp --output-dir results/az
+python -m train.gumbel_az --resume results/az/last.pt --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts --device cuda --amp --waves 150 --output-dir results/az
+```
+
+双方共享当前网络，多局联合批处理搜索叶节点。每个位置默认有 25% 概率使用 128 次模拟并学习改进策略，其余位置使用 16 次模拟。所有位置都学习完赛价值、期限和分差。只有证明必胜的残局会直接改着，普通阻断由搜索比较。训练保留原始颜色。标准卡表包含贵族时的精确颜色自同构验证见 [Splendor-Zero M0](https://github.com/teddyli18000/splendor-zero/blob/main/docs/M0.md)。
+
+Replay Ring 默认在内存中保留最近 50 万个位置。`--replay-mmap DIR` 将同样的数据结构放入磁盘上的临时映射，由正常退出清理。每新增一个位置默认获得 2 个回放采样额度，未凑满一个 batch 的额度延续到下一波。达到 `--warmup-games` 的完赛局数后开始累计额度。续训从 `last.pt` 恢复模型、优化器、学习率进度、随机状态和剩余额度，重建 replay 并重新等待完赛预热。可通过增加 `--waves` 延长运行。
+
+固定的 `--eval-seed` 用于配对评测和选择 `best.pt`。对手为 Greedy 和由 `--eval-opponent` 指定的冻结快照，省略时冻结初始化权重。终评使用独立的 `--final-eval-seed` 并写入 `final_eval.json`。逐波报告 `gumbel_az.json` 记录回放大小、训练损失、自博弈吞吐、根和叶批次大小及实际深搜比例。`--smoke` 使用较小预算跑完 8 局和两波更新。
 
 ## 参考资料
 

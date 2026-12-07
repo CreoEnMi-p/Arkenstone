@@ -94,6 +94,7 @@ def test_reserving_a_public_card_blocks_the_opponents_final_purchase():
     world.bank[3] -= 2
     tactic = _solve(world)
     assert (tactic.action, tactic.reason) == (Action.RESERVE_MARKET, "block_purchase")
+    assert solve_endgame(world.get_observation(0), world.legal_mask(), proven_only=True) is None
     world.step(tactic.action)
     assert not world.legal_mask()[Action.BUY_MARKET]
 
@@ -240,12 +241,12 @@ def test_tree_expands_different_opponent_replies_and_backs_up_actor_values(monke
     root_mask = LegalMask(1 << root_action)
     opponent_edges = None
     batches = []
-    run_wave = mcts._run_wave
+    finish = mcts._Root.result
 
-    def capture(obs, actions, agent, rng, depth, roots):
+    def capture(root):
         nonlocal opponent_edges
-        run_wave(obs, actions, agent, rng, depth, roots)
-        opponent_edges = next(iter(roots[root_action].children.values())).edges
+        opponent_edges = next(iter(root.edges[root_action].children.values())).edges
+        return finish(root)
 
     class ReplyPolicy:
         def predict_observations(self, leaves):
@@ -259,7 +260,7 @@ def test_tree_expands_different_opponent_replies_and_backs_up_actor_values(monke
                 values[i] = 0.5
             return Prediction(logits, values, torch.empty(0), torch.empty(0))
 
-    monkeypatch.setattr(mcts, "_run_wave", capture)
+    monkeypatch.setattr(mcts._Root, "result", capture)
     result = gumbel_search(game.get_observation(0), root_mask, _root_policy([root_action], [1.0]),
                            ReplyPolicy(), Random(9), SearchConfig(simulations=16, depth=2))
     buy = opponent_edges[Action.BUY_MARKET]
@@ -291,12 +292,12 @@ def test_zero_noise_uses_pure_prior_and_minmax_handles_equal_q(monkeypatch):
         def random(self):
             pytest.fail("zero Gumbel scale must not draw a random perturbation")
 
-    def equal_values(obs, selected, agent, rng, depth, roots):
-        for action in selected:
-            roots[action].visits += 1
-            roots[action].total += 0.25
+    def equal_values(root, action, frontier):
+        edge = root.edges[action]
+        edge.pending += 1
+        return mcts._Path([(0, edge)], 0, None, 0.25)
 
-    monkeypatch.setattr(mcts, "_run_wave", equal_values)
+    monkeypatch.setattr(mcts._Root, "simulate", equal_values)
     config = SearchConfig(simulations=16, candidates=2, q_norm="minmax")
     first = gumbel_search(game.get_observation(0), mask, policy, None, NoNoise(1), config)
     second = gumbel_search(game.get_observation(0), mask, policy, None, NoNoise(8), config)
@@ -306,21 +307,21 @@ def test_zero_noise_uses_pure_prior_and_minmax_handles_equal_q(monkeypatch):
     assert [first.probabilities[a] for a in actions] == pytest.approx([0.6, 0.3, 0.1])
 
 
-def test_final_selection_cannot_prefer_a_lower_visit_survivor(monkeypatch):
+def test_final_halving_compares_equal_visits_before_spending_leftover_budget(monkeypatch):
     game = WorldState.new(Catalog((_card(1, 1),), ()), seed=4)
     heavy, light = list(game.legal_mask().actions())[:2]
     mask = LegalMask((1 << heavy) | (1 << light))
 
-    def score_paths(obs, selected, agent, rng, depth, roots):
-        for action in selected:
-            roots[action].visits += 1
-            roots[action].total += -1 if action == heavy else 1
+    def score_paths(root, action, frontier):
+        edge = root.edges[action]
+        edge.pending += 1
+        return mcts._Path([(0, edge)], 0, None, -1 if action == heavy else 1)
 
-    monkeypatch.setattr(mcts, "_run_wave", score_paths)
+    monkeypatch.setattr(mcts._Root, "simulate", score_paths)
     result = gumbel_search(game.get_observation(0), mask, _root_policy([heavy, light], [0.55, 0.45]),
                            None, Random(42), SearchConfig(simulations=17))
-    assert result.visits[heavy] == 9 and result.visits[light] == 8
-    assert result.action == heavy
+    assert result.visits[heavy] == 8 and result.visits[light] == 9
+    assert result.action == light
     assert result.probabilities[light] > result.probabilities[heavy]
 
 
@@ -328,3 +329,78 @@ def test_final_selection_cannot_prefer_a_lower_visit_survivor(monkeypatch):
 def test_invalid_search_configuration_is_rejected(invalid):
     with pytest.raises(ValueError):
         SearchConfig(**invalid)
+
+
+def test_completed_q_weights_the_visited_prior_and_blends_the_root():
+    edges = {0: mcts._Edge(prior=0.6, visits=1, total=1),
+             1: mcts._Edge(prior=0.2, visits=3, total=-3),
+             2: mcts._Edge(prior=0.2)}
+    assert mcts._completed_q(edges, -0.5) == pytest.approx({0: 1, 1: -1, 2: 0.3})
+    config = SearchConfig(c_visit=1, c_scale=0.5)
+    assert mcts._scaled_q(edges, -0.5, config) == pytest.approx({0: 2, 1: -2, 2: 0.6})
+
+
+@pytest.mark.parametrize("simulations", [16, 32, 128, 256, 512, 1024])
+def test_full_root_coverage_finds_low_prior_win(catalog, simulations, monkeypatch):
+    game = WorldState.new(catalog, seed=4)
+    actions = list(game.legal_mask().actions())
+    choice = actions[-1]
+    policy = _root_policy(actions, [1 / (len(actions) - 1)] * (len(actions) - 1) + [1e-10])
+
+    def score_path(root, action, frontier):
+        edge = root.edges[action]
+        edge.pending += 1
+        return mcts._Path([(0, edge)], 0, None, 1 if action == choice else -1)
+
+    monkeypatch.setattr(mcts._Root, "simulate", score_path)
+    result = gumbel_search(game.get_observation(0), game.legal_mask(), policy, None, Random(2),
+                           SearchConfig(simulations=simulations))
+    assert sum(result.visits) == simulations
+    if simulations >= 128:
+        assert result.action == choice and all(result.visits[a] > 0 for a in actions)
+    else:
+        assert result.visits[choice] == 0
+
+
+def test_full_turn_cap_includes_same_actor_microsteps_and_default_extends_deeper():
+    game = WorldState.new(Catalog((_card(1, 1),), ()), seed=0)
+    game.players[0].tokens[:] = [2, 2, 2, 2, 2, 0]
+    game.bank[:5] = [2] * 5
+    first = next(game.legal_mask().actions())
+    mask = LegalMask(1 << first)
+    obs = game.get_observation(0)
+    neural = _agent()
+    policy = _root_policy([first], [1.0])
+    cap = gumbel_search(obs, mask, policy, neural, Random(9), SearchConfig(128, turn_depth=1))
+    legacy = gumbel_search(obs, mask, policy, neural, Random(9), SearchConfig(128, depth=3))
+    unlimited = gumbel_search(obs, mask, policy, neural, Random(9), SearchConfig(128))
+    assert cap.max_depth == 4
+    assert legacy.max_depth == 3
+    assert unlimited.max_depth > cap.max_depth
+
+
+def test_cross_game_search_batches_match_serial_search(catalog, monkeypatch):
+    worlds = [WorldState.new(catalog, seed=seed) for seed in (3, 4, 5)]
+    neural = _agent()
+    requests = []
+    for seed, world in enumerate(worlds):
+        obs, mask = world.get_observation(0), world.legal_mask()
+        requests.append(mcts.SearchRequest(obs, mask, neural.decide(obs, mask), Random(seed),
+                                           SearchConfig(simulations=16 + seed, gumbel_scale=1)))
+    frontiers = []
+    predict = neural.predict_observations
+
+    def measure(rows):
+        frontiers.append(len(rows))
+        return predict(rows)
+
+    monkeypatch.setattr(neural, "predict_observations", measure)
+    jointly = mcts.gumbel_search_batch(requests, neural)
+    joint_batch = max(frontiers)
+    frontiers.clear()
+    for request, actual, seed in zip(requests, jointly, range(3), strict=True):
+        expected = gumbel_search(request.observation, request.mask, request.policy, neural, Random(seed), request.config)
+        assert actual.action == expected.action
+        assert actual.visits == expected.visits and actual.max_depth == expected.max_depth
+        assert actual.probabilities == pytest.approx(expected.probabilities, abs=1e-5)
+    assert joint_batch > max(frontiers)

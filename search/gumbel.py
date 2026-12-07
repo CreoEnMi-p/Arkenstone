@@ -1,7 +1,9 @@
-"""Root sequential halving with batched information-set tree search."""
+"""Batched information-set Gumbel AlphaZero for two-player games."""
 
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from math import exp, isfinite, log, sqrt
+from math import exp, isfinite, log
 from random import Random
 
 from agents.neural import NeuralAgent, NeuralDecision
@@ -11,19 +13,35 @@ from engine import ACTION_COUNT, ActorObservation, LegalMask, WorldState
 @dataclass(frozen=True)
 class SearchConfig:
     simulations: int = 16
-    depth: int = 3
-    candidates: int = 8
-    value_weight: float = 1.0
+    depth: int | None = None  # Legacy micro-step cap.
+    candidates: int | None = None
+    value_weight: float = 1.0  # Legacy multiplier on the Q transform.
     gumbel_scale: float = 0.0
     q_norm: str = "none"
+    turn_depth: int | None = None
+    c_visit: float = 50.0
+    c_scale: float = 1.0
 
     def __post_init__(self) -> None:
-        if min(self.simulations, self.depth, self.candidates) < 1 or not (isfinite(self.value_weight) and self.value_weight > 0):
-            raise ValueError("search needs positive simulations, depth, width, and value weight")
-        if not isfinite(self.gumbel_scale) or self.gumbel_scale < 0:
-            raise ValueError("Gumbel scale must be finite and nonnegative")
+        if self.simulations < 1 or any(cap is not None and cap < 1
+                                      for cap in (self.depth, self.candidates, self.turn_depth)):
+            raise ValueError("search budgets and caps must be positive")
+        for value in (self.value_weight, self.c_visit, self.c_scale, self.gumbel_scale):
+            if not isfinite(value) or value < 0:
+                raise ValueError("search weights must be finite and nonnegative")
+        if self.value_weight == 0:
+            raise ValueError("value_weight must be positive")
         if self.q_norm not in ("none", "minmax"):
             raise ValueError("Q normalization must be none or minmax")
+
+
+@dataclass(frozen=True)
+class SearchRequest:
+    observation: ActorObservation
+    mask: LegalMask
+    policy: NeuralDecision
+    rng: Random
+    config: SearchConfig = SearchConfig()
 
 
 @dataclass(frozen=True)
@@ -32,12 +50,27 @@ class SearchResult:
     probabilities: tuple[float, ...]
     value: float
     visits: tuple[int, ...]
+    max_depth: int
+    mean_depth: float
 
 
 def _minimum_budget(width: int) -> int:
     if width <= 2:
         return width
     return width + _minimum_budget((width + 1) // 2)
+
+
+def _value(value: float) -> float:
+    if not isfinite(value):
+        raise ValueError("search value must be finite")
+    return max(-1.0, min(1.0, value))
+
+
+def _softmax(logits: dict[int, float]) -> dict[int, float]:
+    offset = max(logits.values())
+    weights = {action: exp(logit - offset) for action, logit in logits.items()}
+    total = sum(weights.values())
+    return {action: weight / total for action, weight in weights.items()}
 
 
 @dataclass(slots=True)
@@ -52,20 +85,41 @@ class _Edge:
         return self.total / self.visits if self.visits else fallback
 
 
+def _completed_q(edges: dict[int, _Edge], value: float) -> dict[int, float]:
+    visited = [edge for edge in edges.values() if edge.visits]
+    count = sum(edge.visits for edge in visited)
+    mass = sum(edge.prior for edge in visited)
+    if count:
+        mean = (sum(edge.prior * edge.q(value) for edge in visited) / mass if mass
+                else sum(edge.total for edge in visited) / count)
+        value = (value + count * mean) / (1 + count)
+    return {action: edge.q(value) for action, edge in edges.items()}
+
+
+def _scaled_q(edges: dict[int, _Edge], value: float, config: SearchConfig) -> dict[int, float]:
+    estimates = _completed_q(edges, value)
+    if config.q_norm == "minmax":
+        low, high = min(estimates.values()), max(estimates.values())
+        # Normalize into [-1, 1] without amplifying near-identical values.
+        spread = max(0.05, high - low)
+        center = (low + high) / 2
+        estimates = {action: 2 * (q - center) / spread for action, q in estimates.items()}
+    scale = config.value_weight * config.c_scale * (config.c_visit + max(edge.visits for edge in edges.values()))
+    return {action: scale * q for action, q in estimates.items()}
+
+
 @dataclass(eq=False, slots=True)
 class _Node:
-    actor: int
     edges: dict[int, _Edge] = field(default_factory=dict)
+    logits: dict[int, float] = field(default_factory=dict)
     value: float = 0.0
 
-    def select(self) -> int:
-        exploration = 1.5 * sqrt(1 + sum(edge.visits + edge.pending for edge in self.edges.values()))
-
-        def puct(action: int) -> float:
-            edge = self.edges[action]
-            return edge.q(self.value) + exploration * edge.prior / (1 + edge.visits + edge.pending)
-
-        return max(self.edges, key=puct)
+    def select(self, config: SearchConfig) -> int:
+        delta = _scaled_q(self.edges, self.value, config)
+        improved = _softmax({action: logit + delta[action] for action, logit in self.logits.items()})
+        total = 1 + sum(edge.visits + edge.pending for edge in self.edges.values())
+        return max(improved, key=lambda action: improved[action] -
+                   (self.edges[action].visits + self.edges[action].pending) / total)
 
 
 @dataclass(slots=True)
@@ -80,105 +134,136 @@ class _Path:
         for actor, edge in self.edges:
             edge.pending -= 1
             edge.visits += 1
-            # A discard or payment can keep the same actor for several edges.
+            # Payment, discards and noble choice may keep the same actor.
             edge.total += value if actor == self.actor else -value
 
 
-def _run_wave(
-    obs: ActorObservation, actions: list[int], agent: NeuralAgent, rng: Random, depth: int, roots: dict[int, _Edge],
-) -> None:
-    paths = []
-    frontier = {}
-    for action in actions:
-        world = WorldState.sample(obs, rng)
-        actor = obs.viewer
+@dataclass(slots=True)
+class _Root:
+    request: SearchRequest
+    edges: dict[int, _Edge] = field(init=False)
+    prior: dict[int, float] = field(init=False)
+    perturbed: dict[int, float] = field(init=False)
+    winner: int | None = None
+    depth_sum: int = 0
+    max_depth: int = 0
+
+    def __post_init__(self) -> None:
+        obs, mask, policy, rng, config = (self.request.observation, self.request.mask, self.request.policy,
+                                          self.request.rng, self.request.config)
+        if not mask.bits or obs.viewer != obs.active_player or obs.rules.player_count != 2:
+            raise ValueError("search requires an active, nonterminal two-player observation")
+        self.edges = {action: _Edge(prior=policy.probabilities[action]) for action in mask.actions()}
+        self.prior = {action: log(max(edge.prior, 1e-30)) for action, edge in self.edges.items()}
+        self.perturbed = self.prior if config.gumbel_scale == 0 else {
+            action: score - config.gumbel_scale * log(-log(max(rng.random(), 1e-30)))
+            for action, score in self.prior.items()
+        }
+
+    def _q(self) -> dict[int, float]:
+        return _scaled_q(self.edges, _value(self.request.policy.value), self.request.config)
+
+    def waves(self) -> Iterator[list[int]]:
+        config = self.request.config
+        remaining = config.simulations
+        width = min(config.candidates or len(self.edges), len(self.edges), remaining)
+        while _minimum_budget(width) > remaining:
+            width -= 1
+        active = sorted(self.edges, key=lambda action: -self.perturbed[action])[:width]
+        while len(active) > 1:
+            count = len(active)
+            survivors = (count + 1) // 2
+            rounds = (count - 1).bit_length()
+            reserve = _minimum_budget(survivors) if count > 2 else 0
+            visits = min((remaining - reserve) // count, max(1, remaining // (count * rounds)))
+            for _ in range(visits):
+                yield active
+            remaining -= visits * count
+            q = self._q()
+            active = sorted(active, key=lambda action: -(self.perturbed[action] + q[action]))[:survivors]
+        self.winner = active[0]
+        # Spend indivisible budget on the winner after the equal-visit comparison.
+        for _ in range(remaining):
+            yield active
+
+    def simulate(self, action: int, frontier: dict[_Node, tuple[ActorObservation, LegalMask]]) -> _Path:
+        request = self.request
+        obs, config = request.observation, request.config
+        world = WorldState.sample(obs, request.rng)
         edges = []
-        edge = roots[action]
-        for ply in range(1, depth + 1):
-            edges.append((actor, edge))
+        edge = self.edges[action]
+        while True:
+            edges.append((world.active_player, edge))
             edge.pending += 1
             world.step(action)
+            depth = len(edges)
             if world.winners is not None:
                 outcome = 0.0 if not world.winners else (1.0 if obs.viewer in world.winners else -1.0)
-                paths.append(_Path(edges, obs.viewer, None, outcome))
+                path = _Path(edges, obs.viewer, None, outcome)
                 break
-
             actor = world.active_player
             observation = world.get_observation(actor)
             child = edge.children.get(observation)
             if child is None:
-                child = edge.children[observation] = _Node(actor)
-            if not child.edges or ply == depth:
-                if not child.edges and child not in frontier:
-                    frontier[child] = (observation, world.legal_mask())
-                paths.append(_Path(edges, child.actor, child))
+                child = edge.children[observation] = _Node()
+                frontier[child] = (observation, world.legal_mask())
+            if (not child.edges or depth == config.depth or
+                    world.turn - obs.turn == config.turn_depth):
+                path = _Path(edges, actor, child)
                 break
-
-            action = child.select()
+            action = child.select(config)
             edge = child.edges[action]
+        self.depth_sum += depth
+        self.max_depth = max(self.max_depth, depth)
+        return path
 
-    if frontier:
-        prediction = agent.predict_observations(list(frontier.values()))
-        for (child, (_, mask)), probabilities, value in zip(
-            frontier.items(), prediction.logits.softmax(dim=-1).tolist(), prediction.value.tolist(), strict=True,
-        ):
-            child.edges = {action: _Edge(prior=probabilities[action]) for action in mask.actions()}
-            child.value = value
-    for path in paths:
-        path.backup()
+    def result(self) -> SearchResult:
+        action = self.winner
+        assert action is not None
+        q = self._q()
+        policy = _softmax({a: prior + q[a] for a, prior in self.prior.items()})
+        return SearchResult(action, tuple(policy.get(a, 0.0) for a in range(ACTION_COUNT)),
+                            self.edges[action].q(_value(self.request.policy.value)),
+                            tuple(self.edges[a].visits if a in self.edges else 0 for a in range(ACTION_COUNT)),
+                            self.max_depth, self.depth_sum / self.request.config.simulations)
 
 
-def _completed_q(roots: dict[int, _Edge], value: float, normalization: str) -> dict[int, float]:
-    estimates = {action: edge.q(value) for action, edge in roots.items()}
-    if normalization == "minmax":
-        low = min(estimates.values())
-        scale = max(0.05, max(estimates.values()) - low)
-        return {action: (q - low) / scale for action, q in estimates.items()}
-    return estimates
+def gumbel_search_batch(
+    requests: Sequence[SearchRequest], agent: NeuralAgent, telemetry: Counter | None = None,
+) -> list[SearchResult]:
+    roots = [_Root(request) for request in requests]
+    running = [(root, root.waves()) for root in roots]
+    while running:
+        frontier = {}
+        paths = []
+        following = []
+        for root, waves in running:
+            actions = next(waves, None)
+            if actions is not None:
+                following.append((root, waves))
+                paths.extend(root.simulate(action, frontier) for action in actions)
+        if frontier:
+            prediction = agent.predict_observations(list(frontier.values()))
+            if telemetry is not None:
+                telemetry.update(leaf_batches=1, leaf_rows=len(frontier))
+                telemetry["max_leaf_batch"] = max(telemetry["max_leaf_batch"], len(frontier))
+            for (child, (_, mask)), logits, value in zip(
+                frontier.items(), prediction.logits.float().tolist(), prediction.value.tolist(), strict=True,
+            ):
+                legal = tuple(mask.actions())
+                high = max(logits[action] for action in legal)
+                child.logits = {action: max(logits[action] - high, -70.0) for action in legal}
+                child.edges = {action: _Edge(prior=probability)
+                               for action, probability in _softmax(child.logits).items()}
+                child.value = _value(value)
+        for path in paths:
+            path.backup()
+        running = following
+    return [root.result() for root in roots]
 
 
 def gumbel_search(
     obs: ActorObservation, mask: LegalMask, policy: NeuralDecision, agent: NeuralAgent,
     rng: Random, config: SearchConfig = SearchConfig(),
 ) -> SearchResult:
-    legal = tuple(mask.actions())
-    if not legal:
-        raise ValueError("cannot search a terminal observation")
-    prior = {action: log(max(policy.probabilities[action], 1e-30)) for action in legal}
-    perturbed = prior if config.gumbel_scale == 0 else {
-        action: score - config.gumbel_scale * log(-log(max(rng.random(), 1e-30)))
-        for action, score in prior.items()
-    }
-    width = min(config.candidates, len(legal), config.simulations)
-    while _minimum_budget(width) > config.simulations:
-        width -= 1
-    active = sorted(legal, key=lambda action: -perturbed[action])[:width]
-    roots = {action: _Edge() for action in legal}
-    remaining = config.simulations
-
-    while remaining:
-        count = len(active)
-        next_width = (count + 1) // 2
-        rounds = (count - 1).bit_length()
-        spend = remaining if count <= 2 else min(remaining - _minimum_budget(next_width),
-                                                 max(count, remaining // rounds))
-        paths = [active[index % count] for index in range(spend)]
-        # Back up each batch before selecting the next wave. Processing an
-        # entire round at once would revisit unexpanded nodes with stale values.
-        batch = max(4, count)
-        for offset in range(0, spend, batch):
-            _run_wave(obs, paths[offset:offset + batch], agent, rng, config.depth, roots)
-        remaining -= spend
-        q = _completed_q(roots, policy.value, config.q_norm)
-        if remaining:
-            active.sort(key=lambda action: -(perturbed[action] + config.value_weight * q[action]))
-            active = active[:next_width]
-
-    logits = {action: prior[action] + config.value_weight * q[action] for action in legal}
-    offset = max(logits.values())
-    weights = {action: exp(logit - offset) for action, logit in logits.items()}
-    total = sum(weights.values())
-    chosen = max(active, key=lambda action: (roots[action].visits, perturbed[action] + config.value_weight * q[action]))
-    return SearchResult(chosen, tuple(weights.get(action, 0.0) / total for action in range(ACTION_COUNT)),
-                        roots[chosen].q(policy.value),
-                        tuple(roots[action].visits if action in roots else 0 for action in range(ACTION_COUNT)))
+    return gumbel_search_batch([SearchRequest(obs, mask, policy, rng, config)], agent)[0]
