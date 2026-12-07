@@ -54,6 +54,21 @@ BC 由带探索噪声的 Greedy 行走，由干净 Greedy 标注，按整局划�
 
 用 `--no-domain-physics` 关闭实体数学特征。PPO 可用 `--from-scratch --arch mlp` 或 `--from-scratch --arch entity_attention` 跳过 BC。`--device cuda --amp` 启用支持 BF16 的 CUDA 环境。所有训练和评测入口都接受 `--cards` 和 `--nobles`。
 
+## System 2 与搜索蒸馏
+
+```powershell
+python -m train.system2_smoke --output-dir results/system2-smoke
+python -m train.ppo --checkpoint results/mid-ea/bc.pt --num-workers 4 --critic-warmup-updates 2 --lr-schedule cosine --target-kl 0.02 --output-dir results/parallel-ppo
+python -m train.distill --checkpoint results/mid-ea/best.pt --num-workers 4 --simulations 16 --output-dir results/distill
+python -m eval.quick_eval --agent-a hybrid --checkpoint-a results/mid-ea/best.pt --agent-b greedy --hybrid-mode gated --simulations 16 --games 8 --output results/hybrid-eval.json
+```
+
+混合代理的消融模式为 `system1`、`endgame`、`gated` 和 `always`。用 `--no-endgame` 单独关闭残局判定，`--gate-*` 参数配置触发阈值。先手算杀会检查对方最后一回合的合法得分上界，覆盖所有可能的市场补牌与暗留身份。预留和取宝石拦截考虑可见得分威胁与当前资源，取宝石只影响需要先拿筹码再购买的路线。Gumbel 搜索从当前玩家观测独立采样每条路径，逐轮淘汰根动作，每层批量评估模拟的下一步或叶节点。
+
+评测报告记录两方的单步平均和 P95 决策耗时。对混合代理，`system2_trigger_rate` 统计执行残局判定或 Gumbel 搜索的微步比例，`endgame_trigger_rate`、`endgame_override_rate` 和 `gumbel_trigger_rate` 分别记录残局判定、残局改着和实际搜索。`game_telemetry` 保留逐局计数。
+
+`--num-workers 1` 保留 PPO 的串行采样，多个环境可并行编码并由主进程按策略归组批量推理。预热期间冻结骨干与策略头，校准终局价值、期限概率和分差。KL 超过 `--target-kl` 后提前结束本次 PPO 更新。蒸馏加载 Entity-Attention 权重，拟合搜索分布与混合价值目标，并沿用终局和截尾标签，输出 `distilled.pt`。
+
 ## 参考资料
 
 规则行为依据 Space Cowboys 的英文规则。外部卡表字段及裁判通信方向与 Splendor-Ref 对照，仓库的 Python 状态机、特征和基线为独立实现。 [官方英文规则](https://images-cdn.asmodee.us/filer_public/bb/99/bb99c065-fb11-4cad-a918-e02099fd1a36/spl01_rules.pdf) · [Splendor-Ref 参考版本](https://github.com/inhabae/Splendor-Ref/tree/118f894e80b62a65f42b4b20d7a16d8a96a37fec)

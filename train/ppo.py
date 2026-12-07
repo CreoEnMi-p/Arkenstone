@@ -2,8 +2,10 @@
 
 import argparse
 from collections import Counter, deque
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
+from math import cos, pi
 from pathlib import Path
 from random import Random
 from time import perf_counter
@@ -20,7 +22,8 @@ from nn.checkpoints import load_checkpoint, save_checkpoint
 from nn.models import ActorCritic, build_model
 
 from .common import add_model_args, add_runtime_args, argument_metadata, auxiliary_losses, configure_runtime, model_config, write_json
-from .data import Batch, EpisodeTrace, Example, Frame
+from .data import Batch, EpisodeResult, EpisodeTrace, Example, Frame
+from .parallel import GameSpec, ParallelGames, Request, batch_inputs
 
 
 @dataclass(frozen=True)
@@ -52,10 +55,14 @@ def rollout(
     else:
         raise RuntimeError(f"PPO game exceeded {MAX_STEPS_PER_GAME} micro-steps, seed={board_seed}, seat={seat}")
 
+    return _trajectory(frames, trace.result(), seat, gamma, gae_lambda), step
+
+
+def _trajectory(frames, result: EpisodeResult, seat: int, gamma: float, gae_lambda: float) -> list[RolloutStep]:
     advantage = 0.0
     next_value = 0.0
-    next_turn = trace.completed[seat]
-    reward = trace.outcome(seat)
+    next_turn = result.completed[seat]
+    reward = result.outcome(seat)
     trajectory = []
     for frame, log_prob, value in reversed(frames):
         turn = frame.timing.completed[seat]
@@ -63,12 +70,51 @@ def rollout(
         # A payment, discard or noble sub-step does not advance the player's clock.
         discount = gamma ** delta_turns
         advantage = reward + discount * next_value - value + discount * gae_lambda ** delta_turns * advantage
-        trajectory.append(RolloutStep(trace.example(frame), log_prob, advantage, advantage + value))
+        trajectory.append(RolloutStep(result.example(frame), log_prob, advantage, advantage + value))
         reward, next_value, next_turn = 0.0, value, turn
-    return trajectory[::-1], step
+    return trajectory[::-1]
 
 
-def _update(model, optimizer, steps: list[RolloutStep], args, device: torch.device) -> dict:
+def _parallel_rollout(pool, specs, models, args) -> tuple[list[RolloutStep], int, dict]:
+    policies = {id(model): NeuralAgent(model, amp=args.amp) for model in models.values()}
+    generators = {(spec.index, seat): torch.Generator().manual_seed(seed) for spec in specs
+                  for seat, seed in ((spec.learner_seat, spec.learner_seed), (1 - spec.learner_seat, spec.opponent_seed))}
+    frames = {spec.index: [] for spec in specs}
+    metrics = Counter()
+
+    @torch.no_grad()
+    def choose(requests: list[Request]) -> list[int]:
+        groups = {}
+        for index, request in enumerate(requests):
+            groups.setdefault(id(models[request.policy]), []).append((index, request))
+        actions = [0] * len(requests)
+        for weights, entries in groups.items():
+            tokens, masks = batch_inputs([request for _, request in entries])
+            prediction = policies[weights].predict_batch(tokens, masks)
+            logits = prediction.logits.cpu()
+            log_probs = logits.log_softmax(dim=-1)
+            probabilities = log_probs.exp()
+            values = prediction.value.tolist()
+            metrics.update(neural_batches=1, neural_rows=len(entries))
+            for row, (index, request) in enumerate(entries):
+                generator = generators[(request.spec.index, request.seat)]
+                action = int(torch.multinomial(probabilities[row], 1, generator=generator).item())
+                actions[index] = action
+                if request.policy == "learner":
+                    frame = Frame(tokens[row], masks[row], action, request.seat, request.timing)
+                    frames[request.spec.index].append((frame, log_probs[row, action].item(), values[row]))
+        return actions
+
+    completed = pool.play(specs, choose)
+    seats = {spec.index: spec.learner_seat for spec in specs}
+    trajectories = [step for result in completed for step in _trajectory(
+        frames[result.index], result.episode, seats[result.index], args.gamma, args.gae_lambda,
+    )]
+    metrics["mean_inference_batch_size"] = metrics["neural_rows"] / metrics["neural_batches"]
+    return trajectories, sum(result.micro_steps for result in completed), dict(metrics)
+
+
+def _update(model, optimizer, steps: list[RolloutStep], args, device: torch.device, *, warmup: bool = False) -> dict:
     data = Batch.stack([step.example for step in steps])
     old_log_probs = torch.tensor([step.old_log_prob for step in steps], dtype=torch.float32)
     advantages = torch.tensor([step.advantage for step in steps], dtype=torch.float32)
@@ -77,6 +123,11 @@ def _update(model, optimizer, steps: list[RolloutStep], args, device: torch.devi
     totals = dict(loss=0.0, policy_loss=0.0, value_loss=0.0, entropy=0.0, horizon_loss=0.0, score_diff_loss=0.0,
                   approx_kl=0.0, clip_fraction=0.0)
     model.train()
+    heads = {id(parameter) for parameter in model.outcomes.parameters()}
+    for parameter in model.parameters():
+        parameter.requires_grad_(not warmup or id(parameter) in heads)
+    seen = updates = 0
+    stopped_kl = None
     for _ in range(args.epochs):
         for indices in torch.randperm(len(data)).split(args.batch_size):
             batch = data.take(indices, device)
@@ -85,25 +136,34 @@ def _update(model, optimizer, steps: list[RolloutStep], args, device: torch.devi
             distribution = torch.distributions.Categorical(logits=prediction.logits, validate_args=False)
             log_ratio = distribution.log_prob(batch.actions) - old_log_probs[indices].to(device)
             ratio = log_ratio.exp()
+            approx_kl = ((ratio - 1) - log_ratio).mean()
+            if not warmup and args.target_kl is not None and approx_kl.item() > args.target_kl:
+                stopped_kl = approx_kl.item()
+                break
             advantage = advantages[indices].to(device)
             clipped = ratio.clamp(1 - args.clip, 1 + args.clip)
             policy_loss = -torch.minimum(ratio * advantage, clipped * advantage).mean()
             value_loss = F.mse_loss(prediction.value, value_targets[indices].to(device))
             entropy = distribution.entropy().mean()
             horizon, score = auxiliary_losses(prediction, batch)
-            loss = (policy_loss + args.value_weight * value_loss - args.entropy_weight * entropy
-                    + args.horizon_weight * horizon + args.score_weight * score)
+            loss = args.value_weight * value_loss + args.horizon_weight * horizon + args.score_weight * score
+            if not warmup:
+                loss = loss + policy_loss - args.entropy_weight * entropy
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
             optimizer.step()
 
-            approx_kl = ((ratio - 1) - log_ratio).mean()
             clip_fraction = ((ratio - 1).abs() > args.clip).float().mean()
             values = (loss, policy_loss, value_loss, entropy, horizon, score, approx_kl, clip_fraction)
             for name, value in zip(totals, values):
                 totals[name] += value.item() * len(batch)
-    return {key: value / (len(data) * args.epochs) for key, value in totals.items()}
+            seen += len(batch)
+            updates += 1
+        if stopped_kl is not None:
+            break
+    return {**{key: value / max(1, seen) for key, value in totals.items()}, "optimizer_steps": updates,
+            "critic_warmup": warmup, "early_stop_kl": stopped_kl}
 
 
 def _matchups(catalog: Catalog, model: ActorCritic, historical: ActorCritic, args) -> dict:
@@ -157,6 +217,10 @@ def _parse(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argparse.Na
     parser.add_argument("--snapshot-every", type=int)
     parser.add_argument("--eval-every", type=int)
     parser.add_argument("--eval-games", type=int)
+    parser.add_argument("--num-workers", type=int, default=1)
+    parser.add_argument("--critic-warmup-updates", type=int, default=0)
+    parser.add_argument("--lr-schedule", choices=("constant", "cosine"), default="constant")
+    parser.add_argument("--target-kl", type=float)
     args = parser.parse_args(argv)
     for name, small, regular in (
         ("updates", 2, 50), ("games_per_update", 2, 16), ("epochs", 1, 4), ("eval_games", 2, 20),
@@ -171,6 +235,8 @@ def _parse(argv: list[str] | None) -> tuple[argparse.ArgumentParser, argparse.Na
         parser.error("gamma and gae-lambda must be in [0, 1] and clip must be in (0, 1)")
     if not (0 <= args.greedy_prob <= 1 and 0 <= args.history_prob <= 1 - args.greedy_prob):
         parser.error("opponent probabilities must be nonnegative and sum to at most one")
+    if args.num_workers < 1 or not 0 <= args.critic_warmup_updates <= args.updates or (args.target_kl is not None and not args.target_kl > 0):
+        parser.error("use a positive worker count and KL threshold, and warmup within the update budget")
     return parser, args
 
 
@@ -179,6 +245,12 @@ def main(argv: list[str] | None = None) -> None:
     device = configure_runtime(args, parser)
     catalog, source = load_catalog(args, parser)
     model = _optimizer_model(args, device, parser)
+    pool = ParallelGames(catalog, min(args.num_workers, args.games_per_update), physics=model.config.physics_enabled)
+    with (pool if args.num_workers > 1 else nullcontext()) as parallel:
+        _train(model, catalog, source, device, args, parallel)
+
+
+def _train(model, catalog, source, device, args, pool) -> None:
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     snapshots = deque([(0, deepcopy(model).eval())], maxlen=args.history_size)
     rng = Random(args.seed)
@@ -188,33 +260,47 @@ def main(argv: list[str] | None = None) -> None:
     games_played = 0
     for update in range(1, args.updates + 1):
         start = perf_counter()
-        mirror = deepcopy(model).eval()
-        trajectories = []
         opponents = Counter()
-        micro_steps = 0
+        specs = []
+        # No optimizer runs during collection, so identical weight versions can
+        # share a forward even when their behavior seeds and roles differ.
+        models = {"learner": model, "mirror": model, **{
+            f"history:{step}": model if step == update - 1 else snapshot for step, snapshot in snapshots
+        }}
         for _ in range(args.games_per_update):
             choice = rng.random()
             opponent_seed, learner_seed, board_seed = (rng.getrandbits(64) for _ in range(3))
             if choice < args.greedy_prob:
-                opponent: Agent = GreedyAgent()
                 kind = "greedy"
             elif choice < args.greedy_prob + args.history_prob:
-                step, historical = rng.choice(snapshots)
-                opponent = NeuralAgent(historical, temperature=1.0, seed=opponent_seed, amp=args.amp)
+                step, _ = rng.choice(snapshots)
                 kind = f"history:{step}"
             else:
-                opponent = NeuralAgent(mirror, temperature=1.0, seed=opponent_seed, amp=args.amp)
                 kind = "mirror"
-            learner = NeuralAgent(model, temperature=1.0, seed=learner_seed, amp=args.amp)
-            trajectory, steps = rollout(catalog, board_seed, games_played % 2, learner, opponent, args.gamma, args.gae_lambda)
+            specs.append(GameSpec(games_played, board_seed, games_played % 2, kind, learner_seed, opponent_seed))
             games_played += 1
-            trajectories.extend(trajectory)
-            micro_steps += steps
             opponents[kind] += 1
 
+        telemetry = {"mean_inference_batch_size": 1.0}
+        if pool is not None:
+            trajectories, micro_steps, telemetry = _parallel_rollout(pool, specs, models, args)
+        else:
+            trajectories, micro_steps = [], 0
+            for spec in specs:
+                opponent = (GreedyAgent() if spec.opponent == "greedy" else
+                            NeuralAgent(models[spec.opponent], temperature=1.0, seed=spec.opponent_seed, amp=args.amp))
+                learner = NeuralAgent(model, temperature=1.0, seed=spec.learner_seed, amp=args.amp)
+                trajectory, steps = rollout(catalog, spec.seed, spec.learner_seat, learner, opponent, args.gamma, args.gae_lambda)
+                trajectories.extend(trajectory)
+                micro_steps += steps
+
+        progress = (update - 1) / max(1, args.updates - 1)
+        lr = args.lr if args.lr_schedule == "constant" else args.lr * (0.05 + 0.95 * (1 + cos(pi * progress)) / 2)
+        for group in optimizer.param_groups:
+            group["lr"] = lr
         record = {"update": update, "games": games_played, "samples": len(trajectories), "opponents": dict(opponents),
-                  "rollout_steps_per_sec": micro_steps / (perf_counter() - start)}
-        record.update(_update(model, optimizer, trajectories, args, device))
+                  "rollout_steps_per_sec": micro_steps / (perf_counter() - start), "lr": lr, **telemetry}
+        record.update(_update(model, optimizer, trajectories, args, device, warmup=update <= args.critic_warmup_updates))
         training = {"stage": "ppo", "update": update, **metadata}
         if update == 1 or update % args.eval_every == 0 or update == args.updates:
             snapshot_update, historical = snapshots[-1]
