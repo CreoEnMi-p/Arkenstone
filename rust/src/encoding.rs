@@ -1,0 +1,395 @@
+use crate::acquisition::minimum_turns;
+use crate::engine::*;
+
+pub const RAW: usize = 32;
+pub const WIDTH: usize = RAW + 10;
+const OWN: usize = MARKET;
+const OPP: usize = OWN + RESERVE_LIMIT;
+const NOBLES: usize = OPP + RESERVE_LIMIT;
+const PLAYERS: usize = NOBLES + MAX_NOBLES;
+const BANK: usize = PLAYERS + 2;
+pub const ROWS: usize = BANK + 1;
+pub const CELLS: usize = ROWS * WIDTH;
+
+#[derive(Clone, Copy)]
+struct Candidate {
+    id: usize,
+    market: bool,
+    turns: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+struct Plan {
+    turns: i64,
+    points: i64,
+    first: u64,
+    second: Option<u64>,
+}
+
+impl Plan {
+    fn rank(self, gap: i64) -> (i64, u64, Option<u64>) {
+        let turns = if self.points >= gap {
+            self.turns
+        } else {
+            (self.turns * gap + self.points - 1) / self.points
+        };
+        (turns, self.first, self.second)
+    }
+
+    fn has(self, id: u64) -> bool {
+        self.first == id || self.second == Some(id)
+    }
+}
+
+#[derive(Debug)]
+pub struct Clock {
+    pub lower: Option<i64>,
+    pub projected: Option<i64>,
+    pub gap: i64,
+    pub frontier: Vec<(i64, i64)>,
+}
+
+pub struct Physics {
+    pub clock: Clock,
+    pub market_turns: [Option<i64>; MARKET],
+    pub reserved_turns: [Option<i64>; RESERVE_LIMIT],
+    pub blocks: [Option<i64>; MARKET],
+}
+
+fn second_leg(card: &Card, bonus: &Colors, held: &Gems, bank: &Gems, reserve: i64) -> Option<i64> {
+    let (mut cost, mut shortfall, mut stock_gap, mut slowest) = (0, 0, 0, 0);
+    let gold = held[GOLD];
+    for i in 0..COLORS {
+        let price = (card.cost[i] - bonus[i]).max(0);
+        cost += price;
+        let need = (price - held[i]).max(0);
+        shortfall += need;
+        stock_gap += (need - bank[i]).max(0);
+        let after_gold = need - gold;
+        if after_gold > slowest {
+            let doubles = ((bank[i] - DOUBLE_STOCK).div_euclid(2) + 1).max(0);
+            slowest = slowest.max(after_gold - (after_gold / 2).min(doubles));
+        }
+    }
+    if cost > HAND_LIMIT || stock_gap > gold + reserve {
+        return None;
+    }
+    Some(
+        1 + slowest
+            .max((shortfall - gold + DISTINCT_LIMIT - 1).div_euclid(DISTINCT_LIMIT))
+            .max(stock_gap - gold),
+    )
+}
+
+pub fn physics(obs: &Observation, seat: usize, with_frontier: bool) -> Physics {
+    let pos = &obs.position;
+    let player = &pos.players[seat];
+    let market_count = pos.market.iter().flatten().count();
+    let sources = (market_count + obs.deck_sizes.iter().sum::<usize>()) as i64;
+    let reserve = pos.bank[GOLD]
+        .min((RESERVE_LIMIT - player.reserves.len()) as i64)
+        .min(sources);
+    let costs = |id: usize| {
+        minimum_turns(
+            &obs.catalog.cards[id].cost,
+            &player.bonuses,
+            player.tokens[..GOLD].try_into().unwrap(),
+            pos.bank[..GOLD].try_into().unwrap(),
+            player.tokens[GOLD],
+            reserve,
+        )
+    };
+    let mut candidates = Vec::with_capacity(market_count + player.reserves.len());
+    let mut market_turns = [None; MARKET];
+    let mut reserved_turns = [None; RESERVE_LIMIT];
+    for (slot, card) in pos.market.iter().enumerate() {
+        if let Some(id) = card {
+            let turns = costs(*id);
+            market_turns[slot] = turns;
+            candidates.push(Candidate {
+                id: *id,
+                market: true,
+                turns,
+            });
+        }
+    }
+    for (slot, reserve) in player.reserves.iter().enumerate() {
+        if let Some(id) = reserve.card {
+            let turns = costs(id);
+            reserved_turns[slot] = turns;
+            candidates.push(Candidate {
+                id,
+                market: false,
+                turns,
+            });
+        }
+    }
+
+    let mut nobles: Vec<_> = pos
+        .nobles
+        .iter()
+        .flatten()
+        .map(|&id| &obs.catalog.nobles[id])
+        .collect();
+    nobles.sort_unstable_by_key(|noble| (std::cmp::Reverse(noble.points), noble.id));
+    let ceiling = obs.catalog.max_points + nobles.first().map_or(0, |noble| noble.points);
+    let gap = (pos.target - player.score).max(0);
+    let lower = if gap == 0 {
+        Some(0)
+    } else if ceiling > 0 {
+        Some(1 + (gap - 1) / ceiling)
+    } else {
+        None
+    };
+
+    // All cards of the same first color share the hypothetical bonus and noble awards.
+    let gains: [(Colors, i64, [i64; COLORS]); COLORS] = std::array::from_fn(|color| {
+        let mut bonus = player.bonuses;
+        bonus[color] += 1;
+        let first = nobles.iter().position(|noble| eligible(noble, &bonus));
+        let next = std::array::from_fn(|second| {
+            let mut bonus = bonus;
+            bonus[second] += 1;
+            nobles
+                .iter()
+                .enumerate()
+                .find(|(index, noble)| Some(*index) != first && eligible(noble, &bonus))
+                .map_or(0, |(_, noble)| noble.points)
+        });
+        (bonus, first.map_or(0, |index| nobles[index].points), next)
+    });
+    let mut plans = Vec::with_capacity(candidates.len() * candidates.len());
+    for first in candidates.iter().filter(|card| card.turns.is_some()) {
+        let card = &obs.catalog.cards[first.id];
+        let turns = first.turns.unwrap();
+        let (bonus, first_gain, next_gains) = &gains[card.color];
+        let points = card.points + first_gain;
+        plans.push(Plan {
+            turns,
+            points,
+            first: card.id,
+            second: None,
+        });
+        let paid = payment(card, &player.bonuses, &player.tokens);
+        let spent: Gems = std::array::from_fn(|i| paid[i].min(player.tokens[i]));
+        let held = std::array::from_fn(|i| player.tokens[i] - spent[i]);
+        let bank: Gems = std::array::from_fn(|i| pos.bank[i] + spent[i]);
+        let slots = player.reserves.len() - usize::from(!first.market);
+        let reserve = bank[GOLD]
+            .min((RESERVE_LIMIT - slots) as i64)
+            .min(sources - i64::from(first.market));
+        for second in candidates.iter().filter(|other| other.id != first.id) {
+            let second = &obs.catalog.cards[second.id];
+            if let Some(next) = second_leg(second, bonus, &held, &bank, reserve) {
+                plans.push(Plan {
+                    turns: turns + next,
+                    points: points + second.points + next_gains[second.color],
+                    first: card.id,
+                    second: Some(second.id),
+                });
+            }
+        }
+    }
+    let mut blocks = [None; MARKET];
+    let projected = if gap == 0 {
+        blocks.fill(Some(0));
+        Some(0)
+    } else {
+        let best = plans
+            .iter()
+            .copied()
+            .filter(|plan| plan.points > 0)
+            .min_by_key(|plan| plan.rank(gap));
+        best.map(|best| {
+            let base = best.rank(gap).0;
+            for (slot, &card) in pos.market.iter().enumerate() {
+                if let Some(card) = card {
+                    let id = obs.catalog.cards[card].id;
+                    blocks[slot] = if best.has(id) {
+                        plans
+                            .iter()
+                            .copied()
+                            .filter(|plan| plan.points > 0 && !plan.has(id))
+                            .map(|plan| plan.rank(gap).0 - base)
+                            .min()
+                    } else {
+                        Some(0)
+                    };
+                }
+            }
+            base
+        })
+    };
+    let mut frontier = vec![(0, 0)];
+    if with_frontier {
+        let size = plans
+            .iter()
+            .map(|plan| plan.turns)
+            .max()
+            .unwrap_or_default() as usize
+            + 1;
+        let mut by_turn = vec![0; size];
+        for plan in plans {
+            by_turn[plan.turns as usize] = by_turn[plan.turns as usize].max(plan.points);
+        }
+        for (turn, points) in by_turn.into_iter().enumerate() {
+            if points > frontier.last().unwrap().1 {
+                frontier.push((turn as i64, points));
+            }
+        }
+    }
+    Physics {
+        clock: Clock {
+            lower,
+            projected,
+            gap,
+            frontier,
+        },
+        market_turns,
+        reserved_turns,
+        blocks,
+    }
+}
+
+fn scale(value: i64, denominator: i64) -> f32 {
+    (value as f64 / denominator as f64) as f32
+}
+fn estimated(value: Option<i64>) -> f32 {
+    value.map_or(-1.0, |v| scale(v, 10))
+}
+
+fn row(tokens: &mut [f32], slot: usize) -> &mut [f32] {
+    let row = &mut tokens[slot * WIDTH..(slot + 1) * WIDTH];
+    row[0] = 1.0;
+    row
+}
+
+fn card_row(row: &mut [f32], card: Option<&Card>, reserve: &Reserve, pending: bool, target: i64) {
+    row[reserve.level] = 1.0;
+    row[4] = indicator(card.is_some());
+    row[5] = indicator(reserve.hidden);
+    row[6] = indicator(pending);
+    if let Some(card) = card {
+        row[7] = scale(card.points, target);
+        row[8 + card.color] = 1.0;
+        for (i, cost) in card.cost.into_iter().enumerate() {
+            row[13 + i] = scale(cost, 10);
+        }
+    }
+}
+
+pub fn encode(obs: &Observation, mask: Mask, domain: bool, tokens: &mut [f32], legal: &mut [bool]) {
+    let pos = &obs.position;
+    let viewer = obs.viewer;
+    let seats = [viewer, 1 - viewer];
+    let target = pos.target;
+    for action in actions(mask) {
+        legal[action] = true;
+    }
+    let prior = domain.then(|| seats.map(|seat| physics(obs, seat, false)));
+    let pending = pos.payment.map(|payment| payment.action);
+    for (slot, id) in pos.market.iter().enumerate() {
+        if let Some(id) = *id {
+            let card = &obs.catalog.cards[id];
+            let row = row(tokens, slot);
+            card_row(
+                row,
+                Some(card),
+                &Reserve {
+                    card: Some(id),
+                    level: card.level,
+                    hidden: false,
+                },
+                pending == Some(BUY_MARKET + slot),
+                target,
+            );
+            if let Some(prior) = &prior {
+                for (i, feature) in prior.iter().enumerate() {
+                    row[RAW + i] = estimated(feature.market_turns[slot]);
+                    row[RAW + 2 + i] = estimated(feature.blocks[slot]);
+                }
+            }
+        }
+    }
+    for (relative, seat) in seats.into_iter().enumerate() {
+        let player = &pos.players[seat];
+        for (slot, reserve) in player.reserves.iter().enumerate() {
+            let row = row(
+                tokens,
+                if relative == 0 {
+                    OWN + slot
+                } else {
+                    OPP + slot
+                },
+            );
+            card_row(
+                row,
+                reserve.card.map(|id| &obs.catalog.cards[id]),
+                reserve,
+                relative == 0 && pending == Some(BUY_RESERVED + slot),
+                target,
+            );
+            if let Some(prior) = &prior {
+                row[RAW..RAW + 4].fill(-1.0);
+                row[RAW + relative] = estimated(prior[relative].reserved_turns[slot]);
+            }
+        }
+        let row = row(tokens, PLAYERS + relative);
+        for (i, &count) in player.tokens.iter().chain(&player.bonuses).enumerate() {
+            row[i + 1] = scale(count, 10);
+        }
+        row[12] = scale(player.score, target);
+        row[13] = scale(player.purchased.len() as i64, 20);
+        row[14] = scale(player.reserves.len() as i64, RESERVE_LIMIT as i64);
+        row[15] = scale(player.nobles.len() as i64, MAX_NOBLES as i64);
+        if let Some(prior) = &prior {
+            let clock = &prior[relative].clock;
+            let progress = clock
+                .projected
+                .zip(prior[0].clock.projected)
+                .map(|(theirs, own)| theirs - own);
+            row[RAW] = estimated(clock.lower);
+            row[RAW + 1] = estimated(clock.projected);
+            row[RAW + 2] = scale(clock.gap, target);
+            row[RAW + 3] = estimated(progress);
+            row[RAW + 4] = indicator(progress.is_some());
+        }
+    }
+    for (slot, id) in pos.nobles.iter().enumerate() {
+        if let Some(id) = *id {
+            let noble = &obs.catalog.nobles[id];
+            let row = row(tokens, NOBLES + slot);
+            row[1] = scale(noble.points, target);
+            for (color, need) in noble.requirements.into_iter().enumerate() {
+                row[2 + color] = scale(need, 5);
+                if domain {
+                    for (i, seat) in seats.into_iter().enumerate() {
+                        row[RAW + i * COLORS + color] =
+                            scale((need - pos.players[seat].bonuses[color]).max(0), 5);
+                    }
+                }
+            }
+        }
+    }
+    let row = row(tokens, BANK);
+    for (i, count) in pos.bank.into_iter().enumerate() {
+        row[1 + i] = scale(count, 7);
+    }
+    for (i, count) in obs.deck_sizes.into_iter().enumerate() {
+        row[7 + i] = scale(count as i64, 40);
+    }
+    row[10 + pos.phase as usize] = 1.0;
+    row[15] = scale(pos.turn as i64, 100);
+    row[16] = indicator(viewer == pos.first);
+    row[17] = scale(target, 15);
+    row[18] = scale(pos.passes as i64, 2);
+    if let Some(payment) = pos.payment {
+        for (i, count) in payment.tokens.into_iter().enumerate() {
+            row[19 + i] = scale(count, 10);
+        }
+    }
+}
+
+fn indicator(value: bool) -> f32 {
+    u8::from(value) as f32
+}

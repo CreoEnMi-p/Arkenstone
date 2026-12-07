@@ -71,6 +71,26 @@ Gumbel 搜索为每条路径从当前行动者观测独立采样，按实际行�
 
 `--num-workers 1` 保留 PPO 的串行采样，多个环境可并行编码并由主进程按策略归组批量推理。预热期间冻结骨干与策略头，校准终局价值、期限概率和分差。KL 超过 `--target-kl` 后提前结束本次 PPO 更新。蒸馏加载 Entity-Attention 权重，拟合搜索分布与混合价值目标，并沿用终局和截尾标签，输出 `distilled.pt`。
 
+## Rust 后端
+
+原生扩展需要 Rust 1.88 或更新版本。Windows 使用 MSVC 工具链及 Visual Studio C++ Build Tools，安装后在同一 Python 环境执行以下命令。
+
+```powershell
+python -m pip install -e '.[test,train]'
+python -m pip install ./rust
+python -m pytest -q
+cargo test --manifest-path rust/Cargo.toml
+```
+
+`train.gumbel_az` 和 `eval.quick_eval` 默认使用 `--backend auto`。安装扩展时启用 Rust，缺少扩展时使用 Python。`--backend rust` 要求安装扩展，`--backend python` 可以固定使用参考实现。Rust 推进微步和搜索树，依观测进行决定化，通过 Rayon 批量编码，返回连续 NumPy 张量给 PyTorch。CUDA BF16 搜索在每个冻结权重周期复用叶节点前向的 CUDA Graph。搜索保留每局独立的随机流和逐波回传顺序。
+
+```powershell
+python -m train.gumbel_az --backend rust --device cuda --amp --checkpoint results/run/best.pt --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts --output-dir results/az
+python -m eval.quick_eval --backend rust --parallel-games 4 --device cuda --amp --agent-a hybrid --checkpoint-a results/az/best.pt --agent-b greedy --hybrid-mode always --simulations 128 --games 8 --output results/az-eval.json
+```
+
+配对评测对每个盘面交换座次，两种后端均默认单局推进。`mean_step_ms`、`p95_step_ms` 和总体 `policy_ms_per_step` 记录从提交决策请求到收到动作的耗时。显式开启并行后，同批位置会等到整批动作一起返回；独立的 `amortized_policy_ms_per_step` 用策略总用时除以位置数，衡量并行吞吐成本。自博弈报告区分有效叶节点批次和 GPU 实际推理批次，后者包含 CUDA Graph 的填充行。存在本地标准卡表时，原生对照测试同时使用合成和标准卡表。
+
 ## Gumbel AlphaZero 自博弈
 
 ```powershell
