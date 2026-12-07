@@ -72,5 +72,8 @@ class HybridAgent:
         if reasons:
             self.telemetry.update(("gumbel", *(f"gate:{reason}" for reason in reasons)))
             result = gumbel_search(obs, mask, policy, self.neural, self.rng, self.search)
+            self.telemetry["search_depth_sum"] += result.mean_depth * self.search.simulations
+            self.telemetry["search_simulations"] += self.search.simulations
+            self.telemetry["max_search_depth"] = max(self.telemetry["max_search_depth"], result.max_depth)
             return HybridDecision(result.action, result.probabilities, result.value, searched=True, reasons=reasons)
         return HybridDecision(policy.action, policy.probabilities, policy.value)

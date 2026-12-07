@@ -112,7 +112,7 @@ def private_finish_cards(obs: ActorObservation) -> tuple[Card, ...]:
                  and player.score + reserve.card.points >= obs.rules.target_points)
 
 
-def solve_endgame(obs: ActorObservation, mask: LegalMask) -> Tactic | None:
+def solve_endgame(obs: ActorObservation, mask: LegalMask, *, proven_only: bool = False) -> Tactic | None:
     """Prove a current-turn win, or block a visible score threat if a reply exists.
 
     A win from first seat requires beating every affordable final reply, including
@@ -155,6 +155,9 @@ def solve_endgame(obs: ActorObservation, mask: LegalMask) -> Tactic | None:
                     after, unseen, None, hidden=True,
                 ):
                     return Tactic(action, "forced_two_turns")
+
+    if proven_only:
+        return None
 
     # Only invoke the longer test for a plausible race. Stock cannot affect an
     # already affordable purchase, so two-action collection threats are separate.

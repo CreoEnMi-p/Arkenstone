@@ -1,0 +1,391 @@
+"""Continuous Gumbel AlphaZero self-play with randomized playout caps."""
+
+import argparse
+from collections import Counter
+from copy import deepcopy
+from dataclasses import asdict, replace
+from fractions import Fraction
+from hashlib import sha256
+from math import cos, isfinite, pi
+from pathlib import Path
+from random import Random
+from tempfile import TemporaryDirectory
+from time import perf_counter
+
+import torch
+from torch.nn import functional as F
+
+from agents.neural import NeuralAgent
+from engine import ACTION_COUNT
+from engine.catalog_cli import load_catalog
+from nn.checkpoints import load_checkpoint, save_checkpoint
+from nn.models import ModelConfig, Prediction, build_model
+from search.endgame import private_finish_cards, solve_endgame
+from search.gumbel import SearchConfig, SearchRequest, gumbel_search_batch
+
+from .common import (add_model_args, add_runtime_args, argument_metadata, auxiliary_losses,
+                     configure_runtime, model_config, write_json)
+from .data import Batch, Frame
+from .parallel import GameSpec, ParallelGames, Request, batch_inputs
+from .replay import ReplayCredit, ReplayRing
+
+
+def _proven_action(request: Request) -> int | None:
+    obs = request.observation
+    player = obs.players[obs.viewer]
+    cards = [card for card in obs.market if card is not None]
+    cards.extend(reserve.card for reserve in player.reserves)
+    card_points = max((card.points for card in cards), default=0)
+    noble_points = max((noble.points for noble in obs.nobles if noble is not None), default=0)
+    if player.score + card_points + noble_points >= obs.rules.target_points or private_finish_cards(obs):
+        tactic = solve_endgame(obs, request.mask, proven_only=True)
+        return tactic.action if tactic is not None else None
+    return None
+
+
+def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=True):
+    decisions = {}
+    pending = {}
+    for index, request in enumerate(requests):
+        action = (next(request.mask.actions()) if request.mask.bits.bit_count() == 1 else
+                  _proven_action(request) if endgame else None)
+        if action is None:
+            pending[index] = request
+        else:
+            decisions[index] = (action, tuple(float(action == a) for a in range(ACTION_COUNT)))
+    if pending:
+        group = list(pending.values())
+        prediction = (agent.predict_batch(*batch_inputs(group)) if encoded else
+                      agent.predict_observations([(r.observation, r.mask) for r in group]))
+        prediction = Prediction(*(value.float().cpu() for value in prediction))
+        telemetry.update(root_batches=1, root_rows=len(group))
+        searches = []
+        for row, (index, request) in enumerate(pending.items()):
+            policy = agent.describe(Prediction(*(value[row:row + 1] for value in prediction)),
+                                    request.observation.rules.target_points)
+            searches.append(SearchRequest(request.observation, request.mask, policy, rngs[index], configs[index]))
+        results = gumbel_search_batch(searches, agent, telemetry)
+        for index, search, result in zip(pending, searches, results, strict=True):
+            decisions[index] = (result.action, result.probabilities)
+            telemetry["simulations"] += search.config.simulations
+            telemetry["depth_sum"] += result.mean_depth * search.config.simulations
+            telemetry["max_depth"] = max(telemetry["max_depth"], result.max_depth)
+    return [decisions[index] for index in range(len(requests))]
+
+
+def _collect(pool, model, args, search, rng):
+    agent = NeuralAgent(model, amp=args.amp)
+    specs = [GameSpec(index, rng.getrandbits(64), index % 2, "self", rng.getrandbits(64), rng.getrandbits(64))
+             for index in range(args.games_per_wave)]
+    frames = {spec.index: [] for spec in specs}
+    generators = {(spec.index, seat): Random(spec.learner_seed if seat == spec.learner_seat else spec.opponent_seed)
+                  for spec in specs for seat in range(2)}
+    quick = replace(search, simulations=args.fast_simulations)
+    telemetry = Counter()
+
+    def choose(requests: list[Request]) -> list[int]:
+        rngs = [generators[(r.spec.index, r.seat)] for r in requests]
+        deep = [local.random() < args.deep_fraction for local in rngs]
+        decisions = _decide(requests, agent, [search if flag else quick for flag in deep], rngs, telemetry,
+                            endgame=args.endgame)
+        actions = []
+        for request, (action, policy), flag in zip(requests, decisions, deep, strict=True):
+            frame = Frame(torch.from_numpy(request.tokens), torch.from_numpy(request.legal), action,
+                          request.seat, request.timing)
+            frames[request.spec.index].append((frame, policy if flag else None))
+            actions.append(action)
+        return actions
+
+    start = perf_counter()
+    games = pool.play(specs, choose)
+    elapsed = perf_counter() - start
+    episodes = []
+    for game in games:
+        examples, policies, mask = [], [], []
+        for frame, policy in frames[game.index]:
+            examples.append(game.episode.example(frame))
+            policies.append(policy if policy is not None else (0.0,) * ACTION_COUNT)
+            mask.append(policy is not None)
+        episodes.append((Batch.stack(examples), torch.tensor(policies, dtype=torch.float32), torch.tensor(mask)))
+
+    positions = sum(game.micro_steps for game in games)
+    return episodes, {
+        "games": len(games), "positions": positions, "seconds": elapsed,
+        "games_per_second": len(games) / elapsed, "positions_per_second": positions / elapsed,
+        "deep_fraction": sum(mask.sum().item() for _, _, mask in episodes) / positions,
+        "mean_root_batch": telemetry["root_rows"] / max(1, telemetry["root_batches"]),
+        "mean_leaf_batch": telemetry["leaf_rows"] / max(1, telemetry["leaf_batches"]),
+        "max_leaf_batch": telemetry["max_leaf_batch"], "max_depth": telemetry["max_depth"],
+        "mean_depth": telemetry["depth_sum"] / max(1, telemetry["simulations"]),
+    }
+
+
+def _losses(prediction, batch, policy, policy_mask):
+    log_probs = prediction.logits.float().log_softmax(dim=-1).masked_fill(~batch.masks, 0.0)
+    policy_rows = -(policy * log_probs).sum(dim=-1)
+    policy_loss = (policy_rows * policy_mask).sum() / policy_mask.sum().clamp_min(1)
+    value_loss = F.mse_loss(prediction.value.float(), batch.outcomes)
+    horizon, score = auxiliary_losses(prediction, batch)
+    return policy_loss, value_loss, horizon, score
+
+
+def _update(model, replay, optimizer, scheduler, args, device, steps):
+    model.train()
+    totals = Counter()
+    for _ in range(steps):
+        batch, policy, mask = replay.sample(args.batch_size, device)
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.amp):
+            prediction = model(batch.tokens, batch.masks)
+        policy_loss, value_loss, horizon, score = _losses(prediction, batch, policy, mask)
+        loss = policy_loss + value_loss + 0.25 * horizon + 0.075 * score
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step()
+        scheduler.step()
+        for name, value in (("loss", loss), ("policy_loss", policy_loss), ("value_loss", value_loss),
+                            ("horizon_loss", horizon), ("score_diff_loss", score)):
+            totals[name] += value.item()
+    return {name: total / steps for name, total in totals.items()}
+
+
+def _evaluate(pool, model, reference, args, search, seed):
+    agent, snapshot = NeuralAgent(model, amp=args.amp), NeuralAgent(reference, amp=args.amp)
+    config = replace(search, simulations=args.eval_simulations, gumbel_scale=0)
+    rng = Random(seed)
+    boards = [(rng.getrandbits(64), rng.getrandbits(64), rng.getrandbits(64))
+              for _ in range(args.eval_games // 2)]
+    report = {}
+    for opponent in ("greedy", "reference"):
+        specs = [GameSpec(2 * index + seat, board, seat, opponent, learner, rival)
+                 for index, (board, learner, rival) in enumerate(boards) for seat in range(2)]
+        generators = {(spec.index, role): Random(policy_seed) for spec in specs
+                      for role, policy_seed in (("learner", spec.learner_seed), ("reference", spec.opponent_seed))}
+        telemetry = Counter()
+
+        def choose(requests):
+            actions = {}
+            for role, scorer in (("learner", agent), ("reference", snapshot)):
+                group = [request for request in requests if request.policy == role]
+                encoded = scorer.model.config.physics_enabled == model.config.physics_enabled
+                decisions = _decide(group, scorer, [config] * len(group),
+                                    [generators[(r.spec.index, role)] for r in group], telemetry, encoded=encoded,
+                                    endgame=args.endgame)
+                actions.update((r.spec.index, decision[0]) for r, decision in zip(group, decisions, strict=True))
+            return [actions[request.spec.index] for request in requests]
+
+        start = perf_counter()
+        games = pool.play(specs, choose)
+        outcomes = [game.episode.outcome(spec.learner_seat) for game, spec in zip(games, specs, strict=True)]
+        margins = [game.episode.scores[spec.learner_seat] - game.episode.scores[1 - spec.learner_seat]
+                   for game, spec in zip(games, specs, strict=True)]
+        report[opponent] = {
+            "wins": outcomes.count(1), "losses": outcomes.count(-1), "draws": outcomes.count(0),
+            "win_rate": outcomes.count(1) / len(outcomes), "mean_outcome": sum(outcomes) / len(outcomes),
+            "mean_score_diff": sum(margins) / len(margins), "seconds": perf_counter() - start,
+            "mean_depth": telemetry["depth_sum"] / max(1, telemetry["simulations"]),
+            "max_depth": telemetry["max_depth"],
+        }
+    return {"seed": seed, "opponents": report}
+
+
+def _schedule(args, optimizer):
+    def multiplier(step):
+        if step < args.warmup_steps:
+            return (step + 1) / args.warmup_steps
+        progress = min(1.0, (step - args.warmup_steps) / (args.decay_steps - args.warmup_steps))
+        return 0.1 + 0.9 * (1 + cos(pi * progress)) / 2
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, multiplier)
+
+
+def _cpu_weights(model):
+    return {name: value.detach().to(device="cpu", copy=True) for name, value in model.state_dict().items()}
+
+
+def _selection_score(evaluation):
+    scores = evaluation["opponents"].values()
+    return sum(score["mean_outcome"] for score in scores), sum(score["mean_score_diff"] for score in scores)
+
+
+def _parse(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_runtime_args(parser)
+    add_model_args(parser)
+    initialization = parser.add_mutually_exclusive_group()
+    initialization.add_argument("--checkpoint", type=Path, help="Initialize from existing BC, PPO or AZ weights")
+    initialization.add_argument("--resume", type=Path, help="Continue a previous Gumbel-AZ last.pt")
+    parser.add_argument("--eval-opponent", type=Path, help="Frozen historical checkpoint (default: initial weights)")
+    parser.add_argument("--replay-mmap", type=Path, help="Directory for a temporary memory-mapped replay")
+    parser.add_argument("--replay-capacity", type=int, default=500_000)
+    parser.add_argument("--replay-ratio", type=float, default=2.0, help="Sampled replay positions per new position")
+    parser.add_argument("--warmup-games", type=int)
+    parser.add_argument("--num-workers", type=int)
+    parser.add_argument("--games-per-wave", type=int)
+    parser.add_argument("--waves", type=int, help="Target total waves, including any resumed waves")
+    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--lr", type=float, default=2e-4)
+    parser.add_argument("--warmup-steps", type=int, default=100)
+    parser.add_argument("--decay-steps", type=int, default=50_000)
+    parser.add_argument("--deep-fraction", type=float, default=0.25)
+    parser.add_argument("--fast-simulations", type=int)
+    parser.add_argument("--deep-simulations", type=int)
+    parser.add_argument("--candidates", type=int)
+    parser.add_argument("--search-depth", type=int, help="Legacy depth cap in micro-steps")
+    parser.add_argument("--turn-depth", type=int, help="Depth cap in completed player turns")
+    parser.add_argument("--c-visit", type=float, default=50.0)
+    parser.add_argument("--c-scale", type=float, default=1.0)
+    parser.add_argument("--q-norm", choices=("none", "minmax"), default="none")
+    parser.add_argument("--gumbel-scale", type=float, default=1.0)
+    parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--eval-games", type=int)
+    parser.add_argument("--eval-simulations", type=int)
+    parser.add_argument("--eval-every", type=int)
+    parser.add_argument("--eval-seed", type=int, default=684217)
+    parser.add_argument("--final-eval-seed", type=int, default=958193)
+    parser.add_argument("--final-eval", action=argparse.BooleanOptionalAction, default=True)
+    args = parser.parse_args(argv)
+    for name, smoke, regular in (("waves", 2, 100), ("games_per_wave", 4, 16), ("num_workers", 4, 8),
+                                 ("warmup_games", 2, 32), ("fast_simulations", 4, 16),
+                                 ("deep_simulations", 16, 128), ("eval_games", 2, 16),
+                                 ("eval_simulations", 4, 32), ("eval_every", 1, 5)):
+        if getattr(args, name) is None:
+            setattr(args, name, smoke if args.smoke else regular)
+    if min(args.waves, args.games_per_wave, args.num_workers, args.fast_simulations, args.deep_simulations,
+           args.batch_size, args.eval_simulations, args.replay_capacity, args.eval_every) < 1:
+        parser.error("training, evaluation and search counts must be positive")
+    if args.warmup_games < 0 or not 0 <= args.warmup_steps < args.decay_steps:
+        parser.error("invalid warmup or cosine schedule")
+    if not all(isfinite(number) and number > 0 for number in (args.lr, args.replay_ratio)):
+        parser.error("learning rate and replay ratio must be finite and positive")
+    if not 0 <= args.deep_fraction <= 1 or args.deep_simulations < args.fast_simulations:
+        parser.error("invalid playout cap mix")
+    if args.eval_games < 2 or args.eval_games % 2 or len({args.seed, args.eval_seed, args.final_eval_seed}) != 3:
+        parser.error("evaluation requires an even game count and distinct training, selection and final seeds")
+    if args.resume and args.eval_opponent:
+        parser.error("the resume checkpoint already contains the frozen evaluation opponent")
+    try:
+        search = SearchConfig(args.deep_simulations, args.search_depth, candidates=args.candidates,
+                              gumbel_scale=args.gumbel_scale, q_norm=args.q_norm, turn_depth=args.turn_depth,
+                              c_visit=args.c_visit, c_scale=args.c_scale)
+    except ValueError as error:
+        parser.error(str(error))
+    return parser, args, search
+
+
+def _training_contract(args, catalog):
+    names = ("seed", "replay_ratio", "batch_size", "warmup_steps", "decay_steps", "lr",
+             "eval_seed", "eval_games", "eval_simulations", "endgame", "candidates", "search_depth",
+             "turn_depth", "c_visit", "c_scale", "q_norm")
+    return {"catalog": sha256(repr(catalog).encode()).hexdigest(), **{name: getattr(args, name) for name in names}}
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser, args, search = _parse(argv)
+    device = configure_runtime(args, parser)
+    catalog, source = load_catalog(args, parser)
+    model, metadata = (load_checkpoint(args.resume or args.checkpoint, device, load_training_state=bool(args.resume))
+                       if args.resume or args.checkpoint else (build_model(model_config(args)).to(device), {}))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    scheduler = _schedule(args, optimizer)
+    rng = Random(args.seed)
+    contract = _training_contract(args, catalog)
+    completed = previous_wave = 0
+    progress = []
+    best_score = best_weights = None
+    balance = Fraction(0)
+
+    if args.resume:
+        state = metadata.get("training_state")
+        if state is None or state.get("version") != 1:
+            parser.error("--resume requires a resumable Gumbel-AZ checkpoint")
+        if state["contract"] != contract:
+            parser.error("catalog, optimizer schedule or selection settings differ from the resume checkpoint")
+        completed, previous_wave, progress = state["games"], state["wave"], state["progress"]
+        if previous_wave > args.waves:
+            parser.error("--waves cannot precede the saved wave")
+        best_score, best_weights = state["best_score"], state["best_weights"]
+        balance = Fraction(*state["credit"])
+        reference = build_model(ModelConfig(**state["reference_config"])).to(device)
+        reference.load_state_dict(state["reference_weights"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        rng.setstate(state["python_rng"])
+        torch.set_rng_state(state["torch_rng"])
+        if device.type == "cuda" and state["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(state["cuda_rng"])
+    else:
+        reference = load_checkpoint(args.eval_opponent, device)[0] if args.eval_opponent else deepcopy(model)
+    reference_weights = _cpu_weights(reference)
+
+    metadata = argument_metadata(args, source, device)
+    if args.replay_mmap is not None:
+        args.replay_mmap.mkdir(parents=True, exist_ok=True)
+    replay_dir = TemporaryDirectory(dir=args.replay_mmap) if args.replay_mmap is not None else None
+    mmap_path = Path(replay_dir.name) / "positions.npy" if replay_dir is not None else None
+    credit = ReplayCredit(args.replay_ratio, args.batch_size, balance)
+    fresh_games = 0
+    workers = min(args.num_workers, max(args.games_per_wave, args.eval_games))
+    try:
+        with ReplayRing(args.replay_capacity, mmap_path) as replay, ParallelGames(
+            catalog, workers, physics=model.config.physics_enabled, include_observations=True,
+        ) as pool:
+            for wave in range(previous_wave + 1, args.waves + 1):
+                episodes, collection = _collect(pool, model, args, search, rng)
+                steps = 0
+                for episode in episodes:
+                    replay.append(*episode)
+                    fresh_games += 1
+                    if fresh_games >= args.warmup_games:
+                        steps += credit.earn(len(episode[0]))
+                completed += len(episodes)
+                losses = _update(model, replay, optimizer, scheduler, args, device, steps)
+                entry = {"wave": wave, "total_games": completed, "replay_size": replay.size,
+                         "replay_credit": float(credit.balance), "optimizer_steps": steps,
+                         "lr": optimizer.param_groups[0]["lr"], **collection, **losses}
+                improved = False
+                if wave % args.eval_every == 0 or wave == args.waves:
+                    evaluation = _evaluate(pool, model, reference, args, search, args.eval_seed)
+                    entry["selection"] = evaluation
+                    score = _selection_score(evaluation)
+                    if best_score is None or score > best_score:
+                        best_score, best_weights = score, _cpu_weights(model)
+                        improved = True
+                progress.append(entry)
+                state = {
+                    "version": 1, "contract": contract, "games": completed, "wave": wave, "progress": progress,
+                    "credit": (credit.balance.numerator, credit.balance.denominator),
+                    "optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(),
+                    "python_rng": rng.getstate(), "torch_rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state() if device.type == "cuda" else None,
+                    "reference_config": asdict(reference.config), "reference_weights": reference_weights,
+                    "best_score": best_score, "best_weights": best_weights,
+                }
+                save_checkpoint(args.output_dir / "last.pt", model, seed=args.seed,
+                                training={"stage": "gumbel_az", "wave": wave}, training_state=state)
+                if improved:
+                    save_checkpoint(args.output_dir / "best.pt", model, seed=args.seed,
+                                    training={"stage": "gumbel_az", "wave": wave, "selection": entry["selection"]})
+                write_json(args.output_dir / "gumbel_az.json", {"config": metadata, "waves": progress})
+                loss = f"loss={losses['loss']:.4f}" if steps else "replay warmup or credit accrual"
+                print(f"Gumbel-AZ wave {wave}: games={completed} positions={collection['positions']} "
+                      f"updates={steps} deep={collection['deep_fraction']:.1%} leaf_batch={collection['mean_leaf_batch']:.1f} "
+                      f"{loss}", flush=True)
+
+            if args.resume or args.final_eval:
+                model.load_state_dict(best_weights)
+            if args.resume:
+                best = max((entry for entry in progress if "selection" in entry),
+                           key=lambda entry: _selection_score(entry["selection"]))
+                save_checkpoint(args.output_dir / "best.pt", model, seed=args.seed,
+                                training={"stage": "gumbel_az", "wave": best["wave"], "selection": best["selection"]})
+            if args.final_eval:
+                report = _evaluate(pool, model, reference, args, search, args.final_eval_seed)
+                write_json(args.output_dir / "final_eval.json", report)
+    finally:
+        if replay_dir is not None:
+            replay_dir.cleanup()
+
+
+if __name__ == "__main__":
+    main()
