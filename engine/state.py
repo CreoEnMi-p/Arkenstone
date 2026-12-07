@@ -142,6 +142,10 @@ class WorldState:
     consecutive_passes: int = 0
     winners: tuple[int, ...] | None = None
 
+    @property
+    def scores(self) -> tuple[int, ...]:
+        return tuple(player.score for player in self.players)
+
     @classmethod
     def new(
         cls, catalog: Catalog, *, seed: int | None = None, rules: Rules = Rules(), first_player: int = 0,

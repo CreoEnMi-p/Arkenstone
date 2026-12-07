@@ -1,0 +1,513 @@
+mod acquisition;
+mod encoding;
+mod engine;
+mod random;
+mod search;
+
+use engine::*;
+use numpy::ndarray::{Array2, Array3};
+use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use random::Random;
+use rayon::prelude::*;
+use search::{Config, ConfigWire, Leaf, Root, SearchResult};
+use std::sync::{Arc, OnceLock};
+
+fn invalid(message: &'static str) -> PyErr {
+    PyValueError::new_err(message)
+}
+
+fn pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("Rayon pool")
+    })
+}
+
+type CardWire = (u64, usize, i64, usize, Colors);
+type NobleWire = (u64, i64, Colors);
+type ReserveWire = (usize, Option<usize>, bool);
+type PlayerWire = (Gems, Colors, Vec<usize>, Vec<ReserveWire>, Vec<usize>, i64);
+type BoardWire = (
+    i64,
+    Gems,
+    [Option<usize>; MARKET],
+    [usize; 3],
+    Vec<Option<usize>>,
+    (usize, usize, usize, usize),
+    usize,
+    Option<(usize, Gems)>,
+    usize,
+    Option<Vec<usize>>,
+);
+type ObservationWire = (BoardWire, Vec<PlayerWire>);
+
+#[pyclass(frozen, module = "_arkenstone_native")]
+struct NativeCatalog(Arc<Catalog>);
+
+#[pymethods]
+impl NativeCatalog {
+    #[new]
+    fn new(cards: Vec<CardWire>, nobles: Vec<NobleWire>) -> PyResult<Self> {
+        let cards = cards
+            .into_iter()
+            .map(|(id, level, points, color, cost)| Card {
+                id,
+                level,
+                points,
+                color,
+                cost,
+            })
+            .collect();
+        let nobles = nobles
+            .into_iter()
+            .map(|(id, points, requirements)| Noble {
+                id,
+                points,
+                requirements,
+            })
+            .collect();
+        Ok(Self(Arc::new(
+            Catalog::new(cards, nobles).map_err(invalid)?,
+        )))
+    }
+}
+
+#[pyclass(frozen, module = "_arkenstone_native")]
+struct NativeObservation(Observation);
+
+impl NativeObservation {
+    fn wire(&self) -> ObservationWire {
+        let obs = &self.0;
+        let pos = &obs.position;
+        let board = (
+            pos.target,
+            pos.bank,
+            pos.market,
+            obs.deck_sizes,
+            pos.nobles.clone(),
+            (obs.viewer, pos.first, pos.active, pos.turn),
+            pos.phase as usize,
+            pos.payment.map(|payment| (payment.action, payment.tokens)),
+            pos.passes,
+            pos.winners.clone(),
+        );
+        let players = pos
+            .players
+            .iter()
+            .map(|player| {
+                let reserves = player
+                    .reserves
+                    .iter()
+                    .map(|r| (r.level, r.card, r.hidden))
+                    .collect();
+                (
+                    player.tokens,
+                    player.bonuses,
+                    player.purchased.clone(),
+                    reserves,
+                    player.nobles.clone(),
+                    player.score,
+                )
+            })
+            .collect();
+        (board, players)
+    }
+}
+
+type PhysicsWire = (
+    Option<i64>,
+    Option<i64>,
+    i64,
+    Vec<(i64, i64)>,
+    [Option<i64>; MARKET],
+    [Option<i64>; RESERVE_LIMIT],
+    [Option<i64>; MARKET],
+);
+
+#[pymethods]
+impl NativeObservation {
+    #[new]
+    fn new(catalog: &NativeCatalog, wire: ObservationWire) -> PyResult<Self> {
+        let (
+            (
+                target,
+                bank,
+                market,
+                deck_sizes,
+                nobles,
+                (viewer, first, active, turn),
+                phase,
+                payment,
+                passes,
+                winners,
+            ),
+            players,
+        ) = wire;
+        let count = players.len();
+        let card_ok = |id| id < catalog.0.cards.len();
+        let noble_ok = |id| id < catalog.0.nobles.len();
+        if !(2..=4).contains(&count)
+            || target < 1
+            || viewer >= count
+            || first >= count
+            || active >= count
+            || nobles.len() > MAX_NOBLES
+            || !market.into_iter().flatten().all(card_ok)
+            || !nobles.iter().flatten().copied().all(noble_ok)
+        {
+            return Err(invalid("invalid public observation"));
+        }
+        let mut checked = Vec::with_capacity(count);
+        for (seat, (tokens, bonuses, purchased, reserves, nobles, score)) in
+            players.into_iter().enumerate()
+        {
+            if reserves.len() > RESERVE_LIMIT
+                || !purchased.iter().copied().all(card_ok)
+                || !nobles.iter().copied().all(noble_ok)
+                || reserves.iter().any(|&(level, card, hidden)| {
+                    let restricted = hidden && seat != viewer;
+                    match card {
+                        Some(id) => {
+                            restricted || !card_ok(id) || catalog.0.cards[id].level != level
+                        }
+                        None => !restricted || !(1..=3).contains(&level),
+                    }
+                })
+            {
+                return Err(invalid("invalid reserve or player observation"));
+            }
+            let reserves = reserves
+                .into_iter()
+                .map(|(level, card, hidden)| Reserve {
+                    level,
+                    card,
+                    hidden,
+                })
+                .collect();
+            checked.push(Player {
+                tokens,
+                bonuses,
+                purchased,
+                reserves,
+                nobles,
+                score,
+            });
+        }
+        let phase = Phase::try_from(phase).map_err(invalid)?;
+        if (phase == Phase::Payment) != payment.is_some()
+            || (phase == Phase::Terminal) != winners.is_some()
+        {
+            return Err(invalid("observation phase and payload disagree"));
+        }
+        let position = Position {
+            target,
+            bank,
+            market,
+            nobles,
+            players: checked,
+            first,
+            active,
+            turn,
+            phase,
+            payment: payment.map(|(action, tokens)| Payment { action, tokens }),
+            passes,
+            winners,
+        };
+        Ok(Self(Observation {
+            catalog: Arc::clone(&catalog.0),
+            position,
+            deck_sizes,
+            viewer,
+        }))
+    }
+
+    fn to_wire(&self) -> ObservationWire {
+        self.wire()
+    }
+
+    fn sample(&self, random_state: Vec<u32>) -> PyResult<(NativeWorld, Vec<u32>)> {
+        let mut random = Random::from_state(random_state).map_err(invalid)?;
+        let world = World::sample(&self.0, &mut random).map_err(invalid)?;
+        Ok((NativeWorld(world), random.state()))
+    }
+
+    fn physics(&self, seat: usize) -> PyResult<PhysicsWire> {
+        if seat >= self.0.position.players.len() {
+            return Err(invalid("seat is outside the table"));
+        }
+        let features = encoding::physics(&self.0, seat, true);
+        let clock = features.clock;
+        Ok((
+            clock.lower,
+            clock.projected,
+            clock.gap,
+            clock.frontier,
+            features.market_turns,
+            features.reserved_turns,
+            features.blocks,
+        ))
+    }
+}
+
+#[pyclass(module = "_arkenstone_native")]
+struct NativeWorld(World);
+
+#[pymethods]
+impl NativeWorld {
+    #[new]
+    #[pyo3(signature = (catalog, random_state, count=2, target=15, first=0))]
+    fn new(
+        catalog: &NativeCatalog,
+        random_state: Vec<u32>,
+        count: usize,
+        target: i64,
+        first: usize,
+    ) -> PyResult<Self> {
+        let random = &mut Random::from_state(random_state).map_err(invalid)?;
+        Ok(Self(
+            World::new(Arc::clone(&catalog.0), count, target, first, random).map_err(invalid)?,
+        ))
+    }
+
+    #[getter]
+    fn active_player(&self) -> usize {
+        self.0.position.active
+    }
+
+    #[getter]
+    fn turn(&self) -> usize {
+        self.0.position.turn
+    }
+
+    #[getter]
+    fn winners(&self) -> Option<Vec<usize>> {
+        self.0.position.winners.clone()
+    }
+
+    #[getter]
+    fn scores(&self) -> Vec<i64> {
+        self.0
+            .position
+            .players
+            .iter()
+            .map(|player| player.score)
+            .collect()
+    }
+
+    fn legal_mask(&self) -> Mask {
+        self.0.legal_mask()
+    }
+
+    fn inventory_is_valid(&self) -> bool {
+        self.0.inventory_is_valid()
+    }
+
+    #[pyo3(signature = (viewer=None))]
+    fn observation(&self, viewer: Option<usize>) -> PyResult<NativeObservation> {
+        let viewer = viewer.unwrap_or(self.0.position.active);
+        if viewer >= self.0.position.players.len() {
+            return Err(invalid("viewer is outside the table"));
+        }
+        Ok(NativeObservation(self.0.observation(viewer)))
+    }
+
+    fn step(&mut self, action: usize) -> PyResult<()> {
+        self.0.step(action).map_err(invalid)
+    }
+}
+
+type BatchArrays<'py> = (Bound<'py, PyArray3<f32>>, Bound<'py, PyArray2<bool>>);
+type EncodedBatch = (Array3<f32>, Array2<bool>);
+type EncodingRow<'a> = (&'a Observation, Mask);
+
+fn encode_rows(rows: &[EncodingRow<'_>], physics: bool) -> EncodedBatch {
+    let count = rows.len();
+    let mut tokens = vec![0.0; count * encoding::CELLS];
+    let mut masks = vec![false; count * ACTIONS];
+    if count >= 4 {
+        pool().install(|| {
+            tokens
+                .par_chunks_mut(encoding::CELLS)
+                .zip(masks.par_chunks_mut(ACTIONS))
+                .zip(rows.par_iter())
+                .for_each(|((tokens, masks), &(obs, mask))| {
+                    encoding::encode(obs, mask, physics, tokens, masks);
+                })
+        });
+    } else {
+        for (row, &(obs, mask)) in rows.iter().enumerate() {
+            encoding::encode(
+                obs,
+                mask,
+                physics,
+                &mut tokens[row * encoding::CELLS..][..encoding::CELLS],
+                &mut masks[row * ACTIONS..][..ACTIONS],
+            );
+        }
+    }
+    (
+        Array3::from_shape_vec((count, encoding::ROWS, encoding::WIDTH), tokens).unwrap(),
+        Array2::from_shape_vec((count, ACTIONS), masks).unwrap(),
+    )
+}
+
+fn arrays<'py>(py: Python<'py>, arrays: EncodedBatch) -> BatchArrays<'py> {
+    (arrays.0.into_pyarray(py), arrays.1.into_pyarray(py))
+}
+
+#[pyfunction]
+fn encode_batch<'py>(
+    py: Python<'py>,
+    positions: Vec<(Py<NativeObservation>, Mask)>,
+    physics: bool,
+) -> PyResult<BatchArrays<'py>> {
+    let owned: Vec<_> = positions
+        .into_iter()
+        .map(|(obs, mask)| (obs.get().0.clone(), mask))
+        .collect();
+    let rows: Vec<_> = owned.iter().map(|(obs, mask)| (obs, *mask)).collect();
+    if rows.iter().any(|&(obs, mask)| {
+        obs.position.players.len() != 2
+            || obs.viewer != obs.position.active
+            || mask == 0
+            || mask >> ACTIONS != 0
+    }) {
+        return Err(invalid(
+            "encoding requires active observations with nonempty legal masks",
+        ));
+    }
+    Ok(arrays(py, py.allow_threads(|| encode_rows(&rows, physics))))
+}
+
+type SearchWire = (
+    Py<NativeObservation>,
+    Mask,
+    Vec<f64>,
+    f64,
+    Vec<u32>,
+    ConfigWire,
+);
+
+#[pyclass(module = "_arkenstone_native")]
+struct SearchBatch {
+    roots: Vec<Root>,
+    leaves: Vec<Vec<Leaf>>,
+    physics: bool,
+}
+
+impl SearchBatch {
+    fn prepare(&mut self) -> Result<Option<EncodedBatch>, &'static str> {
+        if !self.leaves.is_empty() {
+            return Err("submit leaf evaluations before requesting another batch");
+        }
+        while self.roots.iter().any(|root| !root.done()) {
+            self.leaves = if self.roots.len() == 1 {
+                vec![self.roots[0].prepare()?]
+            } else {
+                pool().install(|| {
+                    self.roots
+                        .par_iter_mut()
+                        .map(Root::prepare)
+                        .collect::<Result<Vec<_>, _>>()
+                })?
+            };
+            let rows: Vec<_> = self
+                .leaves
+                .iter()
+                .flatten()
+                .map(|leaf| (&leaf.observation, leaf.mask))
+                .collect();
+            if !rows.is_empty() {
+                return Ok(Some(encode_rows(&rows, self.physics)));
+            }
+            self.apply(&[], &[])?;
+        }
+        Ok(None)
+    }
+
+    fn apply(&mut self, logits: &[f32], values: &[f32]) -> Result<(), &'static str> {
+        let mut offset = 0;
+        for (root, leaves) in self.roots.iter_mut().zip(&self.leaves) {
+            let end = offset + leaves.len();
+            root.update(
+                leaves,
+                &logits[offset * ACTIONS..end * ACTIONS],
+                &values[offset..end],
+            )?;
+            offset = end;
+        }
+        self.leaves.clear();
+        Ok(())
+    }
+}
+
+#[pymethods]
+impl SearchBatch {
+    #[new]
+    fn new(requests: Vec<SearchWire>, physics: bool) -> PyResult<Self> {
+        let mut roots = Vec::with_capacity(requests.len());
+        for (obs, mask, policy, value, random_state, config) in requests {
+            let obs = obs.get().0.clone();
+            let random = Random::from_state(random_state).map_err(invalid)?;
+            let config = Config::try_from(config).map_err(invalid)?;
+            search::validate_root_legality(&obs, mask, &random).map_err(invalid)?;
+            roots.push(Root::new(obs, mask, &policy, value, random, config).map_err(invalid)?);
+        }
+        Ok(Self {
+            roots,
+            leaves: Vec::new(),
+            physics,
+        })
+    }
+
+    fn next_batch<'py>(&mut self, py: Python<'py>) -> PyResult<Option<BatchArrays<'py>>> {
+        let rows = py.allow_threads(|| self.prepare()).map_err(invalid)?;
+        Ok(rows.map(|rows| arrays(py, rows)))
+    }
+
+    fn submit(
+        &mut self,
+        logits: PyReadonlyArray2<'_, f32>,
+        values: PyReadonlyArray1<'_, f32>,
+    ) -> PyResult<()> {
+        let count: usize = self.leaves.iter().map(Vec::len).sum();
+        if count == 0
+            || logits.as_array().dim() != (count, ACTIONS)
+            || values.as_array().len() != count
+        {
+            return Err(invalid("evaluation shape does not match pending leaves"));
+        }
+        let logits = logits
+            .as_slice()
+            .map_err(|_| invalid("logits must be contiguous"))?;
+        let values = values
+            .as_slice()
+            .map_err(|_| invalid("values must be contiguous"))?;
+        self.apply(logits, values).map_err(invalid)
+    }
+
+    fn results(&self) -> PyResult<Vec<SearchResult>> {
+        self.roots
+            .iter()
+            .map(|root| root.result().map_err(PyRuntimeError::new_err))
+            .collect()
+    }
+}
+
+#[pymodule]
+fn _arkenstone_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<NativeCatalog>()?;
+    module.add_class::<NativeObservation>()?;
+    module.add_class::<NativeWorld>()?;
+    module.add_class::<SearchBatch>()?;
+    module.add_function(wrap_pyfunction!(encode_batch, module)?)?;
+    Ok(())
+}

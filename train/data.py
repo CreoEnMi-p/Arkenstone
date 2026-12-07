@@ -5,6 +5,7 @@ from dataclasses import dataclass, fields
 import torch
 
 from engine import WorldState
+from engine.native import NativeWorld
 from nn.models import HORIZONS
 
 
@@ -33,20 +34,20 @@ class EpisodeResult:
 
 
 class EpisodeTrace:
-    def __init__(self, world: WorldState) -> None:
+    def __init__(self, world: WorldState | NativeWorld) -> None:
         self.world = world
         self.completed = [0, 0]
         self.first_hit: list[int | None] = [None, None]
 
     def timing(self) -> Timing:
         target = self.world.rules.target_points
-        return Timing(tuple(self.completed), tuple(player.score >= target for player in self.world.players))
+        return Timing(tuple(self.completed), tuple(score >= target for score in self.world.scores))
 
     def step(self, action: int) -> None:
         actor = self.world.active_player
         previous_turn = self.world.turn
         self.world.step(action)
-        if self.first_hit[actor] is None and self.world.players[actor].score >= self.world.rules.target_points:
+        if self.first_hit[actor] is None and self.world.scores[actor] >= self.world.rules.target_points:
             self.first_hit[actor] = self.completed[actor] + 1
         if self.world.turn != previous_turn:
             self.completed[actor] += 1
@@ -55,7 +56,7 @@ class EpisodeTrace:
         if self.world.winners is None:
             raise ValueError("outcome requires a completed game")
         return EpisodeResult(tuple(self.completed), tuple(self.first_hit), self.world.winners,
-                             tuple(player.score for player in self.world.players), self.world.rules.target_points)
+                             self.world.scores, self.world.rules.target_points)
 
     def example(self, frame: "Frame") -> "Example":
         return self.result().example(frame)

@@ -1,0 +1,673 @@
+use crate::engine::{actions, bit, Mask, Observation, Position, World, ACTIONS};
+use crate::random::Random;
+use std::collections::HashMap;
+
+pub type ConfigWire = (
+    usize,
+    Option<usize>,
+    Option<usize>,
+    f64,
+    f64,
+    bool,
+    Option<usize>,
+    f64,
+    f64,
+);
+
+#[derive(Clone, Copy)]
+pub struct Config {
+    pub simulations: usize,
+    depth: Option<usize>,
+    candidates: Option<usize>,
+    value_weight: f64,
+    gumbel_scale: f64,
+    minmax: bool,
+    turn_depth: Option<usize>,
+    c_visit: f64,
+    c_scale: f64,
+}
+
+impl TryFrom<ConfigWire> for Config {
+    type Error = &'static str;
+
+    fn try_from(wire: ConfigWire) -> Result<Self, Self::Error> {
+        let (
+            simulations,
+            depth,
+            candidates,
+            value_weight,
+            gumbel_scale,
+            minmax,
+            turn_depth,
+            c_visit,
+            c_scale,
+        ) = wire;
+        if simulations == 0
+            || [depth, candidates, turn_depth]
+                .into_iter()
+                .flatten()
+                .any(|n| n == 0)
+        {
+            return Err("search budgets and caps must be positive");
+        }
+        if value_weight == 0.0
+            || [value_weight, gumbel_scale, c_visit, c_scale]
+                .into_iter()
+                .any(|weight| !weight.is_finite() || weight < 0.0)
+        {
+            return Err("invalid search weight");
+        }
+        Ok(Self {
+            simulations,
+            depth,
+            candidates,
+            value_weight,
+            gumbel_scale,
+            minmax,
+            turn_depth,
+            c_visit,
+            c_scale,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct Edge {
+    action: usize,
+    prior: f64,
+    logit: f64,
+    visits: usize,
+    total: f64,
+    pending: usize,
+}
+
+impl Edge {
+    fn new(action: usize, prior: f64, logit: f64) -> Self {
+        Self {
+            action,
+            prior,
+            logit,
+            visits: 0,
+            total: 0.0,
+            pending: 0,
+        }
+    }
+    fn q(&self, fallback: f64) -> f64 {
+        if self.visits > 0 {
+            self.total / self.visits as f64
+        } else {
+            fallback
+        }
+    }
+}
+
+struct Node {
+    actor: usize,
+    value: f64,
+    edges: Vec<Edge>,
+}
+
+fn softmax(values: &mut [f64]) {
+    let maximum = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let sum: f64 = values
+        .iter_mut()
+        .map(|value| {
+            *value = (*value - maximum).exp();
+            *value
+        })
+        .sum();
+    for value in values {
+        *value /= sum;
+    }
+}
+
+fn min_budget(width: usize) -> usize {
+    if width <= 2 {
+        width
+    } else {
+        width + min_budget(width.div_ceil(2))
+    }
+}
+
+fn bounded_value(value: f64) -> Result<f64, &'static str> {
+    if !value.is_finite() {
+        return Err("search value must be finite");
+    }
+    Ok(value.clamp(-1.0, 1.0))
+}
+
+impl Node {
+    fn completed(&self) -> impl Iterator<Item = f64> + '_ {
+        let mut visits = 0;
+        let mut weight = 0.0;
+        let mut weighted = 0.0;
+        let mut total = 0.0;
+        for edge in &self.edges {
+            if edge.visits > 0 {
+                visits += edge.visits;
+                weight += edge.prior;
+                weighted += edge.prior * edge.q(self.value);
+                total += edge.total;
+            }
+        }
+        let mixed = if visits == 0 {
+            self.value
+        } else {
+            let mean = if weight > 0.0 {
+                weighted / weight
+            } else {
+                total / visits as f64
+            };
+            (self.value + visits as f64 * mean) / (1.0 + visits as f64)
+        };
+        self.edges.iter().map(move |edge| edge.q(mixed))
+    }
+
+    fn scaled(&self, config: Config, values: &mut [f64]) {
+        let mut low = f64::INFINITY;
+        let mut high = f64::NEG_INFINITY;
+        let mut most = 0;
+        for ((target, q), edge) in values.iter_mut().zip(self.completed()).zip(&self.edges) {
+            *target = q;
+            low = low.min(q);
+            high = high.max(q);
+            most = most.max(edge.visits);
+        }
+        let multiplier = config.value_weight * config.c_scale * (config.c_visit + most as f64);
+        if config.minmax {
+            let center = (low + high) / 2.0;
+            let spread = (high - low).max(0.05);
+            values
+                .iter_mut()
+                .for_each(|q| *q = multiplier * (2.0 * (*q - center) / spread));
+        } else {
+            values.iter_mut().for_each(|q| *q *= multiplier);
+        }
+    }
+
+    fn select(&self, config: Config) -> usize {
+        let mut buffer = [0.0; ACTIONS];
+        let values = &mut buffer[..self.edges.len()];
+        self.scaled(config, values);
+        let mut count = 1;
+        for (value, edge) in values.iter_mut().zip(&self.edges) {
+            *value += edge.logit;
+            count += edge.visits + edge.pending;
+        }
+        softmax(values);
+        let mut best = (0, f64::NEG_INFINITY);
+        for (index, (&value, edge)) in values.iter().zip(&self.edges).enumerate() {
+            let score = value - (edge.visits + edge.pending) as f64 / count as f64;
+            if score > best.1 {
+                best = (index, score);
+            }
+        }
+        best.0
+    }
+
+    fn expand(&mut self, mask: Mask, logits: &[f32], value: f32) -> Result<(), &'static str> {
+        let high = actions(mask)
+            .map(|action| logits[action] as f64)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut buffer = [0.0; ACTIONS];
+        let weights = &mut buffer[..mask.count_ones() as usize];
+        for (weight, action) in weights.iter_mut().zip(actions(mask)) {
+            *weight = (logits[action] as f64 - high).max(-70.0);
+        }
+        softmax(weights);
+        self.edges = actions(mask)
+            .zip(weights)
+            .map(|(action, weight)| {
+                Edge::new(action, *weight, (logits[action] as f64 - high).max(-70.0))
+            })
+            .collect();
+        self.value = bounded_value(value as f64)?;
+        Ok(())
+    }
+}
+
+type PublicBranch = (usize, usize, Position, [usize; 3]);
+type PrivateCards = [Option<usize>; crate::engine::RESERVE_LIMIT];
+
+pub struct Leaf {
+    node: usize,
+    pub observation: Observation,
+    pub mask: Mask,
+}
+
+struct Path {
+    edges: Vec<(usize, usize)>,
+    outcome: Outcome,
+}
+
+enum Outcome {
+    Leaf(usize),
+    Terminal(f64),
+}
+
+pub struct Root {
+    observation: Observation,
+    rng: Random,
+    config: Config,
+    nodes: Vec<Node>,
+    public: HashMap<PublicBranch, usize>,
+    information_sets: HashMap<(usize, PrivateCards), usize>,
+    active: Vec<usize>,
+    perturbed: Vec<f64>,
+    remaining: usize,
+    in_round: usize,
+    paths: Vec<Path>,
+    max_depth: usize,
+    depth_total: usize,
+}
+
+pub type SearchResult = (usize, Vec<f64>, f64, Vec<usize>, usize, f64, Vec<u32>);
+
+impl Root {
+    pub fn new(
+        observation: Observation,
+        mask: Mask,
+        policy: &[f64],
+        value: f64,
+        mut rng: Random,
+        config: Config,
+    ) -> Result<Self, &'static str> {
+        if mask == 0
+            || mask >> ACTIONS != 0
+            || policy.len() != ACTIONS
+            || observation.position.players.len() != 2
+            || observation.viewer != observation.position.active
+        {
+            return Err("search requires an active, nonterminal two-player observation");
+        }
+        let edges: Vec<_> = actions(mask)
+            .map(|action| Edge::new(action, policy[action], policy[action].max(1e-30).ln()))
+            .collect();
+        let perturbed: Vec<_> = edges
+            .iter()
+            .map(|edge| {
+                if config.gumbel_scale == 0.0 {
+                    edge.logit
+                } else {
+                    edge.logit - config.gumbel_scale * (-rng.uniform().max(1e-30).ln()).ln()
+                }
+            })
+            .collect();
+        let mut width = config
+            .candidates
+            .unwrap_or(edges.len())
+            .min(edges.len())
+            .min(config.simulations);
+        while min_budget(width) > config.simulations {
+            width -= 1;
+        }
+        let mut active: Vec<_> = (0..edges.len()).collect();
+        active.sort_by(|&a, &b| perturbed[b].partial_cmp(&perturbed[a]).unwrap());
+        active.truncate(width);
+        let root = Node {
+            actor: observation.viewer,
+            edges,
+            value: bounded_value(value)?,
+        };
+        Ok(Self {
+            observation,
+            rng,
+            config,
+            nodes: vec![root],
+            public: HashMap::new(),
+            information_sets: HashMap::new(),
+            active,
+            perturbed,
+            remaining: config.simulations,
+            in_round: 0,
+            paths: Vec::new(),
+            max_depth: 0,
+            depth_total: 0,
+        })
+    }
+
+    fn finish_round(&mut self) {
+        if self.active.len() <= 1 {
+            return;
+        }
+        let mut q = [0.0; ACTIONS];
+        self.nodes[0].scaled(self.config, &mut q[..self.nodes[0].edges.len()]);
+        let score = |index| self.perturbed[index] + q[index];
+        self.active
+            .sort_by(|&a, &b| f64::partial_cmp(&score(b), &score(a)).unwrap());
+        self.active.truncate(self.active.len().div_ceil(2));
+    }
+
+    // A wave has one simulation per surviving root action. Each root retains its
+    // own RNG stream and gets its backups before the following wave.
+    pub fn prepare(&mut self) -> Result<Vec<Leaf>, &'static str> {
+        let mut leaves = Vec::new();
+        if self.remaining == 0 {
+            return Ok(leaves);
+        }
+        if self.in_round == 0 {
+            let count = self.active.len();
+            let next = count.div_ceil(2);
+            let rounds = usize::BITS as usize - (count - 1).leading_zeros() as usize;
+            let reserve = if count > 2 { min_budget(next) } else { 0 };
+            self.in_round = if count == 1 {
+                self.remaining
+            } else {
+                ((self.remaining - reserve) / count).min((self.remaining / (count * rounds)).max(1))
+            };
+        }
+        for index in 0..self.active.len() {
+            self.simulate(self.active[index], &mut leaves)?;
+        }
+        self.in_round -= 1;
+        self.remaining -= self.active.len();
+        Ok(leaves)
+    }
+
+    fn simulate(&mut self, index: usize, leaves: &mut Vec<Leaf>) -> Result<(), &'static str> {
+        let mut world = World::sample(&self.observation, &mut self.rng)?;
+        let mut edges = Vec::new();
+        let mut node = 0;
+        let mut index = index;
+        let mut history = 0;
+        let outcome = loop {
+            let edge = &mut self.nodes[node].edges[index];
+            let action = edge.action;
+            edges.push((node, index));
+            edge.pending += 1;
+            world.step_legal(action);
+            if let Some(winners) = &world.position.winners {
+                let value = if winners.is_empty() {
+                    0.0
+                } else if winners.contains(&self.observation.viewer) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                break Outcome::Terminal(value);
+            }
+
+            // Build a public history independently of both actors' private cards.
+            // At a fixed public history, the active player's hidden reserves are
+            // the only fields that can distinguish two of that player's observations.
+            let actor = world.position.active;
+            let mut public = world.observation(actor);
+            let mut hidden = [None; crate::engine::RESERVE_LIMIT];
+            for (slot, reserve) in public.position.players[actor]
+                .reserves
+                .iter_mut()
+                .enumerate()
+            {
+                if reserve.hidden {
+                    hidden[slot] = reserve.card.take();
+                }
+            }
+            let next = self.public.len() + 1;
+            history = *self
+                .public
+                .entry((history, action, public.position, public.deck_sizes))
+                .or_insert(next);
+            if let Some(&existing) = self.information_sets.get(&(history, hidden)) {
+                node = existing;
+            } else {
+                node = self.nodes.len();
+                self.information_sets.insert((history, hidden), node);
+                self.nodes.push(Node {
+                    actor,
+                    value: 0.0,
+                    edges: Vec::new(),
+                });
+                leaves.push(Leaf {
+                    node,
+                    observation: world.observation(actor),
+                    mask: world.legal_mask(),
+                });
+            }
+            let depth = edges.len();
+            let turns = world.position.turn - self.observation.position.turn;
+            let child = &self.nodes[node];
+            if child.edges.is_empty()
+                || self.config.depth == Some(depth)
+                || self.config.turn_depth == Some(turns)
+            {
+                break Outcome::Leaf(node);
+            }
+            index = child.select(self.config);
+        };
+        self.max_depth = self.max_depth.max(edges.len());
+        self.depth_total += edges.len();
+        self.paths.push(Path { edges, outcome });
+        Ok(())
+    }
+
+    pub fn update(
+        &mut self,
+        leaves: &[Leaf],
+        logits: &[f32],
+        values: &[f32],
+    ) -> Result<(), &'static str> {
+        for ((leaf, logits), &value) in leaves
+            .iter()
+            .zip(logits.as_chunks::<ACTIONS>().0)
+            .zip(values)
+        {
+            self.nodes[leaf.node].expand(leaf.mask, logits, value)?;
+        }
+        let root_actor = self.observation.viewer;
+        for path in self.paths.drain(..) {
+            let (actor, value) = match path.outcome {
+                Outcome::Leaf(node) => (self.nodes[node].actor, self.nodes[node].value),
+                Outcome::Terminal(value) => (root_actor, value),
+            };
+            for (node, index) in path.edges {
+                let parent = &mut self.nodes[node];
+                let edge = &mut parent.edges[index];
+                edge.visits += 1;
+                edge.pending -= 1;
+                edge.total += if actor == parent.actor { value } else { -value };
+            }
+        }
+        if self.in_round == 0 {
+            self.finish_round();
+        }
+        Ok(())
+    }
+
+    pub fn done(&self) -> bool {
+        self.remaining == 0 && self.paths.is_empty()
+    }
+
+    pub fn result(&self) -> Result<SearchResult, &'static str> {
+        if !self.done() {
+            return Err("search is still running");
+        }
+        let root = &self.nodes[0];
+        let winner = &root.edges[self.active[0]];
+        let mut buffer = [0.0; ACTIONS];
+        let logits = &mut buffer[..root.edges.len()];
+        root.scaled(self.config, logits);
+        for (logit, edge) in logits.iter_mut().zip(&root.edges) {
+            *logit += edge.logit;
+        }
+        softmax(logits);
+        let mut policy = vec![0.0; ACTIONS];
+        let mut visits = vec![0; ACTIONS];
+        for (edge, &probability) in root.edges.iter().zip(logits.iter()) {
+            policy[edge.action] = probability;
+            visits[edge.action] = edge.visits;
+        }
+        Ok((
+            winner.action,
+            policy,
+            winner.q(root.value),
+            visits,
+            self.max_depth,
+            self.depth_total as f64 / self.config.simulations as f64,
+            self.rng.state(),
+        ))
+    }
+}
+
+pub fn validate_root_legality(
+    observation: &Observation,
+    mask: Mask,
+    rng: &Random,
+) -> Result<(), &'static str> {
+    let mut copy = Random::from_state(rng.state())?;
+    let legal = World::sample(observation, &mut copy)?.legal_mask();
+    if mask & !legal != 0 || mask & bit(ACTIONS) != 0 {
+        return Err("search mask contains an illegal action");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Card, Catalog, Reserve, BUY_RESERVED, TAKE_DOUBLE};
+    use std::sync::Arc;
+
+    fn random() -> Random {
+        let mut state = (0_u32..624)
+            .map(|x| x.wrapping_mul(0x9e37_79b9))
+            .collect::<Vec<_>>();
+        state.push(624);
+        Random::from_state(state).unwrap()
+    }
+
+    fn settings(sims: usize, scale: f64) -> Config {
+        Config::try_from((sims, None, None, 1.0, 0.0, false, None, 50.0, scale)).unwrap()
+    }
+
+    #[test]
+    fn completed_q_mixes_the_visited_prior_with_the_parent_value() {
+        let mut first = Edge::new(0, 0.6, 0.0);
+        first.visits = 1;
+        first.total = 1.0;
+        let mut second = Edge::new(1, 0.2, 0.0);
+        second.visits = 3;
+        second.total = -3.0;
+        let node = Node {
+            actor: 0,
+            value: -0.5,
+            edges: vec![first, second, Edge::new(2, 0.2, 0.0)],
+        };
+        let completed: Vec<_> = node.completed().collect();
+        assert_eq!(&completed[..2], &[1.0, -1.0]);
+        assert!((completed[2] - 0.3).abs() < 1e-12);
+        let mut scaled = [0.0; 3];
+        node.scaled(settings(16, 0.5), &mut scaled);
+        assert!((scaled[2] - 7.95).abs() < 1e-12);
+    }
+
+    #[test]
+    fn shared_public_history_rejoins_hidden_assignments_and_keeps_private_legality() {
+        let catalog = Arc::new(
+            Catalog::new(
+                vec![
+                    Card {
+                        id: 1,
+                        level: 1,
+                        points: 1,
+                        color: 0,
+                        cost: [0; 5],
+                    },
+                    Card {
+                        id: 2,
+                        level: 1,
+                        points: 1,
+                        color: 0,
+                        cost: [4; 5],
+                    },
+                ],
+                vec![],
+            )
+            .unwrap(),
+        );
+        let mut world = World::new(catalog, 2, 15, 0, &mut random()).unwrap();
+        world.position.market.fill(None);
+        world.position.players[1].reserves.push(Reserve {
+            level: 1,
+            card: Some(0),
+            hidden: true,
+        });
+        world.decks[0] = vec![1];
+        let root_action = TAKE_DOUBLE;
+        let reply = TAKE_DOUBLE + 1;
+        let continuation = TAKE_DOUBLE + 2;
+        let mut policy = [0.0; ACTIONS];
+        policy[root_action] = 1.0;
+        let mut root = Root::new(
+            world.observation(0),
+            bit(root_action),
+            &policy,
+            0.0,
+            random(),
+            settings(32, 0.0),
+        )
+        .unwrap();
+        while !root.done() {
+            let leaves = root.prepare().unwrap();
+            let rows: Vec<_> = leaves
+                .iter()
+                .flat_map(|leaf| {
+                    let mut logits = [f32::NEG_INFINITY; ACTIONS];
+                    let action = if leaf.observation.viewer == 0 {
+                        continuation
+                    } else {
+                        reply
+                    };
+                    logits[if leaf.mask & bit(action) != 0 {
+                        action
+                    } else {
+                        actions(leaf.mask).next().unwrap()
+                    }] = 0.0;
+                    logits
+                })
+                .collect();
+            root.update(&leaves, &rows, &vec![0.5; leaves.len()])
+                .unwrap();
+        }
+
+        let first = root
+            .public
+            .iter()
+            .filter(|((previous, action, _, _), _)| *previous == 0 && *action == root_action)
+            .map(|(_, &history)| history)
+            .collect::<Vec<_>>();
+        assert_eq!(first.len(), 1);
+        let nodes = |history| {
+            root.information_sets
+                .iter()
+                .filter(move |((public, _), _)| *public == history)
+                .map(|(_, &index)| &root.nodes[index])
+                .collect::<Vec<_>>()
+        };
+        let opponent = nodes(first[0]);
+        assert_eq!(opponent.len(), 2);
+        assert_eq!(
+            opponent
+                .iter()
+                .filter(|node| node.edges.iter().any(|edge| edge.action == BUY_RESERVED))
+                .count(),
+            1
+        );
+        let next = root
+            .public
+            .iter()
+            .filter(|((previous, action, _, _), _)| *previous == first[0] && *action == reply)
+            .map(|(_, &history)| history)
+            .collect::<Vec<_>>();
+        assert_eq!(next.len(), 1);
+        let shared = nodes(next[0]);
+        assert_eq!(shared.len(), 1);
+        let edge = shared[0]
+            .edges
+            .iter()
+            .find(|edge| edge.action == continuation)
+            .unwrap();
+        assert!(edge.visits > 1);
+        assert_eq!(edge.pending, 0);
+        assert_eq!(root.result().unwrap().3[root_action], 32);
+    }
+}

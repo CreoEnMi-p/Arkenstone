@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 from collections import Counter
+from itertools import islice
 from math import ceil
 from pathlib import Path
 from random import Random
@@ -17,6 +18,8 @@ if __package__ in (None, ""):
 from agents import Agent, GreedyAgent, RandomAgent
 from engine import Catalog, Rules, WorldState
 from engine.catalog_cli import add_catalog_args, load_catalog
+from engine.native import NativeBackend, add_backend_arg, load_native
+from eval.batch import choose_batch
 from features.entities import extract_features
 
 MAX_STEPS_PER_GAME = 2048
@@ -27,6 +30,7 @@ def quick_eval(
     catalog: Catalog, games: int = 200, seed: int = 42, *,
     contender: AgentFactory = lambda seed: GreedyAgent(), opponent: AgentFactory = RandomAgent,
     names: tuple[str, str] = ("greedy", "random"),
+    backend=None, parallel_games: int = 1,
 ) -> dict:
     if games < 2 or games % 2:
         raise ValueError("paired evaluation needs a positive even number of games")
@@ -35,6 +39,8 @@ def quick_eval(
     first, second = names
     if first == second:
         raise ValueError("paired policies need distinct report names")
+    if parallel_games < 1:
+        raise ValueError("parallel game count must be positive")
     scores = {first: 0, second: 0}
     turns = 0
     steps = 0
@@ -42,41 +48,61 @@ def quick_eval(
     policy_ns = 0
     latencies = {first: [], second: []}
     telemetry = {first: Counter(), second: Counter()}
+    search_batches = Counter()
+    evaluators = {}
     game_telemetry = []
-    for _ in range(games // 2):
-        board_seed, policy_seed = random.getrandbits(64), random.getrandbits(64)
-        for contender_seat in range(2):
-            world = WorldState.new(catalog, seed=board_seed)
-            policies = [contender(policy_seed), opponent(policy_seed)]
-            if contender_seat:
-                policies.reverse()
-            labels = (second, first) if contender_seat else (first, second)
-            for _ in range(MAX_STEPS_PER_GAME):
-                actor = world.active_player
-                start = perf_counter_ns()
-                mask = world.legal_mask()
-                obs = world.get_observation(actor)
-                ready = perf_counter_ns()
-                action = policies[actor].select_action(obs, mask)
-                selected = perf_counter_ns()
-                world.step(action)
-                engine_ns += (ready - start) + (perf_counter_ns() - selected)
-                policy_ns += selected - ready
-                latencies[labels[actor]].append(selected - ready)
-                steps += 1
-                if world.winners is not None:
-                    break
-            else:
-                raise RuntimeError(
-                    f"game exceeded {MAX_STEPS_PER_GAME} micro-steps, seed={board_seed}, contender seat={contender_seat}"
-                )
+    def matches():
+        for _ in range(games // 2):
+            board_seed, policy_seed = random.getrandbits(64), random.getrandbits(64)
+            for contender_seat in range(2):
+                world = (WorldState.new(catalog, seed=board_seed) if backend is None else backend.world(board_seed))
+                policies = [contender(policy_seed), opponent(policy_seed)]
+                if contender_seat:
+                    policies.reverse()
+                labels = (second, first) if contender_seat else (first, second)
+                yield board_seed, contender_seat, world, policies, labels
 
+    scheduled = matches()
+    while group := list(islice(scheduled, parallel_games)):
+        active = [True] * len(group)
+        for _ in range(MAX_STEPS_PER_GAME):
+            start = perf_counter_ns()
+            live = [spec for spec, running in zip(group, active, strict=True) if running]
+            cases = []
+            for _, _, world, policies, _ in live:
+                actor, mask = world.active_player, world.legal_mask()
+                position = None if backend is None else world.position()
+                obs = world.get_observation(actor) if backend is None else backend.unpack(position)
+                cases.append((policies[actor], obs, mask, position))
+            ready = perf_counter_ns()
+            if backend is None and parallel_games == 1:
+                policy, obs, mask, _ = cases[0]
+                actions = [policy.select_action(obs, mask)]
+                timings = [perf_counter_ns() - ready]
+            else:
+                actions, timings = choose_batch(cases, backend, search_batches, evaluators)
+            selected = perf_counter_ns()
+            for (_, _, world, _, labels), action, latency in zip(live, actions, timings, strict=True):
+                latencies[labels[world.active_player]].append(latency)
+                world.step(action)
+            engine_ns += ready - start + perf_counter_ns() - selected
+            policy_ns += selected - ready
+            steps += len(live)
+            active = [world.winners is None for _, _, world, _, _ in group]
+            if not any(active):
+                break
+        else:
+            board_seed, contender_seat, *_ = next(spec for spec, running in zip(group, active) if running)
+            raise RuntimeError(
+                f"game exceeded {MAX_STEPS_PER_GAME} micro-steps, seed={board_seed}, contender seat={contender_seat}"
+            )
+        for board_seed, contender_seat, world, policies, labels in group:
             seat = results[contender_seat]
             seat["games"] += 1
             outcome = "draws" if not world.winners else "wins" if contender_seat in world.winners else "losses"
             seat[outcome] += 1
-            scores[first] += world.players[contender_seat].score
-            scores[second] += world.players[1 - contender_seat].score
+            scores[first] += world.scores[contender_seat]
+            scores[second] += world.scores[1 - contender_seat]
             turns += world.turn
             for label, policy in zip(labels, policies):
                 counts = getattr(policy, "telemetry", None)
@@ -115,19 +141,29 @@ def quick_eval(
         "policy_ms_per_step": policy_ns / steps / 1e6,
         **policies[primary], "policy_metrics": policies,
         "game_telemetry": game_telemetry,
+        **({"mean_leaf_batch": search_batches["leaf_rows"] / search_batches["leaf_batches"],
+            "max_leaf_batch": search_batches["max_leaf_batch"]} if search_batches["leaf_batches"] else {}),
     }
 
 
-def benchmark_features(catalog: Catalog, seed: int, samples: int) -> dict:
-    world = WorldState.new(catalog, seed=seed, rules=Rules())
+def benchmark_features(catalog: Catalog, seed: int, samples: int, backend=None) -> dict:
+    def new_world(seed):
+        return WorldState.new(catalog, seed=seed, rules=Rules()) if backend is None else backend.world(seed)
+
+    world = new_world(seed)
     baseline = GreedyAgent()
     elapsed = 0
     for sample in range(samples):
         if world.winners is not None:
-            world = WorldState.new(catalog, seed=seed + sample)
+            world = new_world(seed + sample)
         obs = world.get_observation(world.active_player)
         start = perf_counter_ns()
-        extract_features(obs)
+        if backend is None:
+            extract_features(obs)
+        else:
+            position = world.position()
+            for seat in range(len(obs.players)):
+                position.physics(seat)
         elapsed += perf_counter_ns() - start
         world.step(baseline.select_action(obs, world.legal_mask()))
     return {"feature_samples": samples, "feature_ms_per_step": elapsed / samples / 1e6}
@@ -161,14 +197,15 @@ def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace
                               c_visit=args.c_visit, c_scale=args.c_scale)
         gate = GateConfig(args.gate_entropy, args.gate_confidence, args.gate_threat_score,
                           args.gate_threat_probability, args.gate_disagreement)
-        return lambda seed: HybridAgent(NeuralAgent(model, temperature=args.temperature, seed=seed), seed=seed,
+        return lambda seed: HybridAgent(NeuralAgent(model, temperature=args.temperature, seed=seed, amp=args.amp), seed=seed,
                                         mode=args.hybrid_mode, endgame=args.endgame, search=search, gate=gate)
-    return lambda seed: NeuralAgent(model, temperature=args.temperature, seed=seed)
+    return lambda seed: NeuralAgent(model, temperature=args.temperature, seed=seed, amp=args.amp)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     add_catalog_args(parser)
+    add_backend_arg(parser)
     parser.add_argument("--games", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--feature-samples", type=int, default=0)
@@ -181,6 +218,8 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--parallel-games", type=int)
+    parser.add_argument("--amp", action="store_true", help="Use CUDA BF16 autocast")
     parser.add_argument("--hybrid-mode", choices=("system1", "endgame", "gated", "always"), default="gated")
     parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--simulations", type=int, default=16)
@@ -204,16 +243,32 @@ def main() -> None:
         parser.error("--games must be a positive even number")
     if args.threads < 1:
         parser.error("--threads must be positive")
+    if args.parallel_games is not None and args.parallel_games < 1:
+        parser.error("--parallel-games must be positive")
+    if args.amp:
+        import torch
+
+        if args.device != "cuda" or not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+            parser.error("--amp requires a CUDA device with BF16 support")
     catalog, source = load_catalog(args, parser)
+    try:
+        native = load_native(args.backend)
+    except RuntimeError as error:
+        parser.error(str(error))
+    backend = None if native is None else NativeBackend(native, catalog)
     contender = _policy_factory(args.agent_a, args.checkpoint_a, args, parser)
     opponent = _policy_factory(args.agent_b, args.checkpoint_b, args, parser)
     names = (args.agent_a, args.agent_b)
     if names[0] == names[1]:
         names = (f"{names[0]}_a", f"{names[1]}_b")
-    report = quick_eval(catalog, args.games, args.seed, contender=contender, opponent=opponent, names=names)
+    parallel_games = args.parallel_games or (8 if backend is not None else 1)
+    report = quick_eval(catalog, args.games, args.seed, contender=contender, opponent=opponent, names=names,
+                        backend=backend, parallel_games=parallel_games)
     report["catalog"] = source
+    report["backend"] = "rust" if backend is not None else "python"
+    report["parallel_games"] = parallel_games
     if args.feature_samples:
-        report.update(benchmark_features(catalog, args.seed, args.feature_samples))
+        report.update(benchmark_features(catalog, args.seed, args.feature_samples, backend))
     payload = json.dumps(report, indent=2) + "\n"
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)

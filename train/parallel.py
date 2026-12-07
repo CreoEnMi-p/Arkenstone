@@ -37,6 +37,7 @@ class Request:
     legal: np.ndarray
     observation: ActorObservation | None
     mask: LegalMask
+    native_position: object | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,8 @@ def _worker(connection: Connection, catalog: Catalog, physics: bool, include_obs
 
 
 class ParallelGames:
+    backend = None
+
     def __init__(self, catalog: Catalog, workers: int, *, physics: bool, include_observations: bool = False) -> None:
         if workers < 1:
             raise ValueError("worker count must be positive")
@@ -169,3 +172,71 @@ class ParallelGames:
 def batch_inputs(requests: list[Request]) -> tuple[torch.Tensor, torch.Tensor]:
     return (torch.from_numpy(np.stack([request.tokens for request in requests])),
             torch.from_numpy(np.stack([request.legal for request in requests])))
+
+
+@dataclass
+class _NativeSlot:
+    spec: GameSpec
+    trace: EpisodeTrace
+    steps: int = 0
+
+    def step(self, action: int) -> None:
+        if self.steps == MAX_STEPS_PER_GAME:
+            raise RuntimeError(f"native game exceeded {MAX_STEPS_PER_GAME} micro-steps, seed={self.spec.seed}")
+        self.trace.step(action)
+        self.steps += 1
+
+
+class NativeGames:
+    """Maintain the same game slots and callback as the Python worker pool."""
+
+    def __init__(self, backend, workers: int, *, physics: bool) -> None:
+        if workers < 1:
+            raise ValueError("worker count must be positive")
+        self.backend = backend
+        self.workers = workers
+        self.physics = physics
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        pass
+
+    def play(self, specs: list[GameSpec], choose: Callable[[list[Request]], list[int]]) -> list[GameResult]:
+        def slot(spec):
+            return _NativeSlot(spec, EpisodeTrace(self.backend.world(spec.seed)))
+
+        waiting = iter(specs)
+        active = [slot(spec) for _, spec in zip(range(self.workers), waiting)]
+        finished = []
+        greedy = GreedyAgent()
+        while active:
+            ready = []
+            continuing = []
+            for game in active:
+                spec, world = game.spec, game.trace.world
+                while world.winners is None:
+                    seat = world.active_player
+                    position = world.position()
+                    obs, mask = self.backend.unpack(position), world.legal_mask()
+                    role = "learner" if seat == spec.learner_seat else spec.opponent
+                    if role != "greedy":
+                        ready.append((game, seat, role, position, obs, mask))
+                        continuing.append(game)
+                        break
+                    game.step(greedy.select_action(obs, mask))
+                else:
+                    finished.append(GameResult(spec.index, game.trace.result(), game.steps))
+                    next_spec = next(waiting, None)
+                    if next_spec is not None:
+                        continuing.append(slot(next_spec))
+            if ready:
+                tokens, masks = self.backend.encode([entry[3] for entry in ready], [entry[5] for entry in ready],
+                                                    self.physics)
+                requests = [Request(game.spec, seat, role, game.trace.timing(), tokens[row], masks[row], obs,
+                                    mask, position) for row, (game, seat, role, position, obs, mask) in enumerate(ready)]
+                for (game, *_), action in zip(ready, choose(requests), strict=True):
+                    game.step(action)
+            active = continuing
+        return sorted(finished, key=lambda result: result.index)

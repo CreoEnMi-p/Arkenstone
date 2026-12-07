@@ -1,0 +1,212 @@
+"""Compare the native engine and search against the Python reference."""
+
+from collections import Counter
+from pathlib import Path
+from random import Random
+
+import pytest
+
+from engine import Action, Catalog, Rules, WorldState
+from engine.native import NativeBackend, load_native
+
+
+@pytest.fixture(scope="module")
+def native():
+    module = load_native("auto")
+    if module is None:
+        pytest.skip("native extension is not installed")
+    return module
+
+
+@pytest.fixture
+def catalogs(catalog):
+    standard = Path(__file__).resolve().parents[1] / "local-data"
+    if (standard / "cards.json").is_file() and (standard / "nobles.json").is_file():
+        actual = Catalog.load(standard / "cards.json", standard / "nobles.json")
+        actual.validate_standard_counts()
+        return catalog, actual
+    return (catalog,)
+
+
+def test_native_2000_paired_random_games(native, catalogs):
+    rng = Random(787234)
+    backends = [NativeBackend(native, catalog) for catalog in catalogs]
+    totals = [[sum(card.level == level for card in backend.catalog.cards) for level in range(1, 4)]
+              for backend in backends]
+    card_ids = [{card.id for card in backend.catalog.cards} for backend in backends]
+    phases = Counter()
+    for game in range(2000):
+        index = game % len(backends)
+        backend = backends[index]
+        rules = Rules(2 + game % 3, 4 + game % 10)
+        seed = rng.getrandbits(64)
+        first = rng.randrange(rules.player_count)
+        oracle = WorldState.new(backend.catalog, seed=seed, rules=rules, first_player=first)
+        world = backend.world(seed, rules, first)
+        for _ in range(2048):
+            actor = oracle.active_player
+            assert world.legal_mask() == (mask := oracle.legal_mask())
+            assert world.inventory_is_valid()
+            inventory = [card.id for deck in oracle.decks for card in deck]
+            inventory.extend(card.id for card in oracle.market if card is not None)
+            inventory.extend(card.id for player in oracle.players for card in player.purchased)
+            inventory.extend(reserve.card.id for player in oracle.players for reserve in player.reserves)
+            assert len(inventory) == len(card_ids[index]) and set(inventory) == card_ids[index]
+            for seat in range(rules.player_count):
+                expected = oracle.get_observation(seat)
+                observed = world.get_observation(seat)
+                assert observed == expected
+                # Every view exposes public stock and deck counts, including dark reserve tiers.
+                if seat == actor:
+                    assert tuple(stock + sum(p.tokens[i] for p in observed.players)
+                                 for i, stock in enumerate(observed.bank)) == rules.initial_bank
+                    cards = Counter(c.level for c in observed.market if c is not None)
+                    cards.update(c.level for p in observed.players for c in p.purchased)
+                    cards.update(r.level for p in observed.players for r in p.reserves)
+                    assert [cards[level] + observed.deck_sizes[level - 1] for level in range(1, 4)] == totals[index]
+                    phases[observed.phase.value] += 1
+            if oracle.winners is not None:
+                assert world.scores == oracle.scores and world.winners == oracle.winners
+                break
+            legal = list(mask.actions())
+            buys = [action for action in legal if Action.BUY_MARKET <= action < Action.RESERVE_MARKET]
+            action = rng.choice(buys if buys and rng.random() < 0.8 else legal)
+            oracle.step(action)
+            world.step(action)
+        else:
+            pytest.fail(f"fuzz game did not terminate: {game=}, {seed=}")
+    assert set(phases) == {"MainAction", "ChooseNoble", "ChoosePayment", "DiscardGems", "Terminal"}
+
+
+def test_native_500_features_and_conditional_samples(native, catalogs):
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    from features.entities import extract_features
+    from nn.encoding import encode_observation
+
+    rng = Random(155213)
+    count = 500 // len(catalogs)
+    for catalog in catalogs:
+        backend = NativeBackend(native, catalog)
+        world = WorldState.new(catalog, seed=24)
+        packed = []
+        masks = []
+        python_rows = []
+        for _ in range(count):
+            if world.winners is not None:
+                world = WorldState.new(catalog, seed=rng.getrandbits(64))
+            obs, mask = world.get_observation(world.active_player), world.legal_mask()
+            held = backend.pack(obs)
+            packed.append(held)
+            masks.append(mask)
+            py_features = extract_features(obs)
+            for seat, player in enumerate(py_features.players):
+                lower, projected, gap, frontier, market, reserves, blocks = held.physics(seat)
+                clock = player.clock
+                assert (lower, projected, gap, tuple(frontier)) == (
+                    clock.lower_bound, clock.projected_turns, clock.remaining_points, clock.frontier,
+                )
+                for entity in py_features.cards:
+                    if entity.owner is None:
+                        assert market[entity.slot] == entity.turns[seat]
+                        assert blocks[entity.slot] == entity.block_turns[seat]
+                    elif entity.owner == seat:
+                        assert reserves[entity.slot] == entity.turns[seat]
+            python_rows.append(encode_observation(obs, mask, use_domain_physics=True))
+            sample_seed = rng.getrandbits(64)
+            left, right = Random(sample_seed), Random(sample_seed)
+            oracle, sampled = WorldState.sample(obs, left), backend.sample(obs, right)
+            assert left.getstate() == right.getstate()
+            assert [oracle.get_observation(i) for i in range(2)] == [sampled.get_observation(i) for i in range(2)]
+            assert sampled.legal_mask() == oracle.legal_mask()
+            for _ in range(3):
+                if world.winners is not None:
+                    break
+                mask = world.legal_mask()
+                legal = list(mask.actions())
+                buys = [a for a in legal if Action.BUY_MARKET <= a < Action.RESERVE_MARKET]
+                world.step(rng.choice(buys or legal))
+        tokens, legal = backend.encode(packed, masks, True)
+        assert tokens.flags.c_contiguous and legal.flags.c_contiguous
+        np.testing.assert_allclose(tokens, torch.stack([row[0] for row in python_rows]).numpy(), atol=1e-5, rtol=0)
+        np.testing.assert_array_equal(legal, torch.stack([row[1] for row in python_rows]).numpy())
+
+
+def test_native_search_matches_python_batches_and_ignores_real_hidden_assignments(native, catalog):
+    torch = pytest.importorskip("torch")
+    from dataclasses import replace
+    from agents.neural import NeuralAgent
+    from nn.models import ModelConfig, build_model
+    from search.gumbel import SearchConfig, SearchRequest, gumbel_search_batch
+    from search.gumbel_native import native_search_batch
+
+    torch.manual_seed(7)
+    torch.set_num_threads(1)
+    neural = NeuralAgent(build_model(ModelConfig("mlp", hidden=16)))
+    backend = NativeBackend(native, catalog)
+    world = WorldState.new(catalog, seed=91)
+    world.step(Action.RESERVE_DECK)
+    changed = world.clone()
+    hidden = changed.players[0].reserves[0]
+    changed.players[0].reserves[0] = replace(hidden, card=changed.decks[0][0])
+    changed.decks[0][0] = hidden.card
+    changed.decks[1].reverse()
+    obs = world.get_observation(world.active_player)
+    assert obs == changed.get_observation(world.active_player)
+    mask = world.legal_mask()
+    assert mask == changed.legal_mask()
+    config = SearchConfig(131, gumbel_scale=1.0, q_norm="minmax", turn_depth=2)
+    requests = [
+        SearchRequest(obs, mask, neural.decide(obs, mask), Random(43), config),
+        SearchRequest(changed.get_observation(world.active_player), mask, neural.decide(obs, mask), Random(43),
+                      config),
+        SearchRequest(obs, mask, neural.decide(obs, mask), Random(88), SearchConfig(17, depth=3, candidates=3)),
+    ]
+    python_requests = [replace(request, rng=Random()) for request in requests]
+    for target, source in zip(python_requests, requests, strict=True):
+        target.rng.setstate(source.rng.getstate())
+    expected = gumbel_search_batch(python_requests, neural)
+    telemetry = Counter()
+    actual = native_search_batch(backend, [backend.pack(r.observation) for r in requests], requests, neural, telemetry)
+    assert actual[0] == actual[1] and telemetry["max_leaf_batch"] > 1
+    for result, reference, native_request, python_request in zip(actual, expected, requests, python_requests, strict=True):
+        assert (result.action, result.visits, result.max_depth, result.mean_depth) == (
+            reference.action, reference.visits, reference.max_depth, reference.mean_depth,
+        )
+        assert result.probabilities == pytest.approx(reference.probabilities, abs=1e-5)
+        assert result.value == pytest.approx(reference.value, abs=1e-6)
+        assert native_request.rng.getstate() == python_request.rng.getstate()
+
+
+def test_native_paired_eval_preserves_seeded_seat_and_score_results(native, catalog):
+    from eval.quick_eval import quick_eval
+
+    backend = NativeBackend(native, catalog)
+    expected = quick_eval(catalog, games=6, seed=358)
+    actual = quick_eval(catalog, games=6, seed=358, backend=backend, parallel_games=4)
+    fields = ("greedy_by_seat", "average_scores", "average_turns", "micro_steps")
+    assert {name: actual[name] for name in fields} == {name: expected[name] for name in fields}
+
+
+def test_cuda_leaf_graph_matches_eager_on_padded_and_reused_batches(native, catalog):
+    torch = pytest.importorskip("torch")
+    np = pytest.importorskip("numpy")
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        pytest.skip("CUDA BF16 unavailable")
+    from agents.neural import NeuralAgent
+    from nn.models import ModelConfig, build_model
+    from search.gumbel_native import NativeLeafEvaluator
+
+    torch.manual_seed(7)
+    backend = NativeBackend(native, catalog)
+    worlds = [backend.world(seed) for seed in range(6)]
+    tokens, masks = backend.encode([world.position() for world in worlds], [world.legal_mask() for world in worlds],
+                                   True)
+    model = build_model(ModelConfig(d_model=32, n_layers=1)).cuda()
+    agent = NeuralAgent(model, amp=True)
+    graph = NativeLeafEvaluator(agent)
+    for rows in (slice(0, 3), slice(1, 5), slice(2, 5), slice(0, 6)):
+        target = agent.predict_batch(torch.from_numpy(tokens[rows]), torch.from_numpy(masks[rows]))
+        logits, values = graph.predict(tokens[rows], masks[rows])
+        np.testing.assert_allclose(logits, target.logits.cpu().numpy(), rtol=0, atol=1e-5)
+        np.testing.assert_allclose(values, target.value.cpu().numpy(), rtol=0, atol=1e-5)

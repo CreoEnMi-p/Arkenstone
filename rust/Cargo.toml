@@ -1,0 +1,20 @@
+[package]
+name = "arkenstone-native"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+
+[lib]
+name = "_arkenstone_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+numpy = "0.23"
+pyo3 = { version = "0.23", features = ["abi3-py311"] }
+rayon = "1.10"
+
+[features]
+extension-module = ["pyo3/extension-module"]
+
+[profile.release]
+lto = "thin"
