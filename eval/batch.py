@@ -25,7 +25,10 @@ def choose_batch(cases, backend, telemetry, evaluators):
     for key, group in groups.items():
         scorer = group[0][1]
         rows = [cases[index] for index, _ in group]
-        if backend is None:
+        python = backend is None or scorer.model.config.plan is not None or any(
+            isinstance(policy, HybridAgent) and policy.search.plan_prior_weight for policy, *_ in rows
+        )
+        if python:
             prediction = scorer.predict_observations([(obs, mask) for _, obs, mask, _ in rows])
         else:
             tokens, masks = backend.encode([position for *_, position in rows],
@@ -47,7 +50,7 @@ def choose_batch(cases, backend, telemetry, evaluators):
                 actions[index] = decision.action
         if pending:
             requests = [request for *_, request in pending]
-            if backend is None:
+            if python:
                 results = gumbel_search_batch(requests, scorer, telemetry)
             else:
                 if key not in evaluators:

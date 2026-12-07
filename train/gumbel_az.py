@@ -19,8 +19,10 @@ from agents.neural import NeuralAgent
 from engine import ACTION_COUNT
 from engine.catalog_cli import load_catalog
 from engine.native import NativeBackend, add_backend_arg, load_native
-from nn.checkpoints import load_checkpoint, save_checkpoint
-from nn.models import ModelConfig, Prediction, build_model
+from nn.checkpoints import load_checkpoint, save_checkpoint, with_plans
+from nn.encoding import TOKEN_COUNT
+from nn.models import PLAN_MODES, ModelConfig, Prediction, build_model
+from nn.plan_encoding import PLAN_FIRST
 from search.endgame import private_finish_cards, solve_endgame
 from search.gumbel import SearchConfig, SearchRequest, gumbel_search_batch
 from search.gumbel_native import NativeLeafEvaluator, native_search_batch
@@ -147,10 +149,23 @@ def _update(model, replay, optimizer, scheduler, args, device, steps):
     totals = Counter()
     for _ in range(steps):
         batch, policy, mask = replay.sample(args.batch_size, device)
+        plan_values = None
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.amp):
-            prediction = model(batch.tokens, batch.masks)
+            if model.config.plan is None:
+                prediction = model(batch.tokens, batch.masks)
+            else:
+                prediction, plan_values = model.forward_with_plans(batch.tokens, batch.masks)
         policy_loss, value_loss, horizon, score = _losses(prediction, batch, policy, mask)
         loss = policy_loss + value_loss + 0.25 * horizon + 0.075 * score
+        if plan_values is not None:
+            # Outcome of the played continuation, conditioned on agreeing with
+            # the route's first action. Unplayed routes have no outcome label.
+            first = batch.tokens[:, TOKEN_COUNT:, PLAN_FIRST].long()
+            played = first == batch.actions[:, None] + 1
+            errors = (plan_values - batch.outcomes[:, None]).square()
+            plan_loss = (errors * played).sum() / played.sum().clamp_min(1)
+            loss = loss + 0.1 * plan_loss
+            totals["plan_loss"] += plan_loss.item()
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -181,8 +196,10 @@ def _evaluate(pool, model, reference, args, search, seed):
             actions = {}
             for role, scorer in (("learner", agent), ("reference", snapshot)):
                 group = [request for request in requests if request.policy == role]
-                encoded = scorer.model.config.physics_enabled == model.config.physics_enabled
-                decisions = _decide(group, scorer, [config] * len(group),
+                encoded = (scorer.model.config.physics_enabled, scorer.model.config.plan) == (
+                    model.config.physics_enabled, model.config.plan)
+                search_config = config if role == 'learner' else replace(config, plan_prior_weight=0)
+                decisions = _decide(group, scorer, [search_config] * len(group),
                                     [generators[(r.spec.index, role)] for r in group], telemetry, encoded=encoded,
                                     endgame=args.endgame, backend=pool.backend, evaluator=evaluators.get(scorer))
                 actions.update((r.spec.index, decision[0]) for r, decision in zip(group, decisions, strict=True))
@@ -199,6 +216,11 @@ def _evaluate(pool, model, reference, args, search, seed):
             "mean_score_diff": sum(margins) / len(margins), "seconds": perf_counter() - start,
             "mean_depth": telemetry["depth_sum"] / max(1, telemetry["simulations"]),
             "max_depth": telemetry["max_depth"],
+            "game_results": [{"board_seed": spec.seed, "learner_seat": spec.learner_seat,
+                              "learner_seed": spec.learner_seed, "opponent_seed": spec.opponent_seed,
+                              "scores": list(game.episode.scores), "outcome": outcome,
+                              "score_diff": margin, "micro_steps": game.micro_steps}
+                             for spec, game, outcome, margin in zip(specs, games, outcomes, margins, strict=True)],
         }
     return {"seed": seed, "opponents": report}
 
@@ -227,6 +249,10 @@ def _parse(argv):
     add_runtime_args(parser)
     add_model_args(parser)
     add_backend_arg(parser)
+    parser.add_argument("--plan-mode", choices=PLAN_MODES, help="Extend an entity checkpoint with multicard plans")
+    parser.add_argument("--plan-cards", type=int, choices=range(3, 6))
+    parser.add_argument("--plan-beam", type=int)
+    parser.add_argument("--plan-prior-weight", type=float, default=0.0)
     initialization = parser.add_mutually_exclusive_group()
     initialization.add_argument("--checkpoint", type=Path, help="Initialize from existing BC, PPO or AZ weights")
     initialization.add_argument("--resume", type=Path, help="Continue a previous Gumbel-AZ last.pt")
@@ -277,12 +303,16 @@ def _parse(argv):
         parser.error("invalid playout cap mix")
     if args.eval_games < 2 or args.eval_games % 2 or len({args.seed, args.eval_seed, args.final_eval_seed}) != 3:
         parser.error("evaluation requires an even game count and distinct training, selection and final seeds")
+    if args.plan_beam is not None and args.plan_beam < 1:
+        parser.error("--plan-beam must be positive")
+    if args.resume and any(value is not None for value in (args.plan_mode, args.plan_beam, args.plan_cards)):
+        parser.error("plan encoding is restored from --resume; omit the plan model options")
     if args.resume and args.eval_opponent:
         parser.error("the resume checkpoint already contains the frozen evaluation opponent")
     try:
         search = SearchConfig(args.deep_simulations, args.search_depth, candidates=args.candidates,
                               gumbel_scale=args.gumbel_scale, q_norm=args.q_norm, turn_depth=args.turn_depth,
-                              c_visit=args.c_visit, c_scale=args.c_scale)
+                              c_visit=args.c_visit, c_scale=args.c_scale, plan_prior_weight=args.plan_prior_weight)
     except ValueError as error:
         parser.error(str(error))
     return parser, args, search
@@ -292,19 +322,25 @@ def _training_contract(args, catalog):
     names = ("seed", "replay_ratio", "batch_size", "warmup_steps", "decay_steps", "lr",
              "eval_seed", "eval_games", "eval_simulations", "endgame", "candidates", "search_depth",
              "turn_depth", "c_visit", "c_scale", "q_norm")
-    return {"catalog": sha256(repr(catalog).encode()).hexdigest(), **{name: getattr(args, name) for name in names}}
+    contract = {"catalog": sha256(repr(catalog).encode()).hexdigest(),
+                **{name: getattr(args, name) for name in names}}
+    if args.plan_prior_weight:
+        contract["plan_prior_weight"] = args.plan_prior_weight
+    return contract
 
 
 def main(argv: list[str] | None = None) -> None:
     parser, args, search = _parse(argv)
     device = configure_runtime(args, parser)
     catalog, source = load_catalog(args, parser)
-    try:
-        native = load_native(args.backend)
-    except RuntimeError as error:
-        parser.error(str(error))
     model, metadata = (load_checkpoint(args.resume or args.checkpoint, device, load_training_state=bool(args.resume))
                        if args.resume or args.checkpoint else (build_model(model_config(args)).to(device), {}))
+    if any(value is not None for value in (args.plan_mode, args.plan_cards, args.plan_beam)):
+        try:
+            model = with_plans(model, args.plan_mode or model.config.plan_mode,
+                               args.plan_cards or model.config.plan_cards, args.plan_beam or model.config.plan_beam)
+        except ValueError as error:
+            parser.error(str(error))
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     scheduler = _schedule(args, optimizer)
     rng = Random(args.seed)
@@ -335,6 +371,13 @@ def main(argv: list[str] | None = None) -> None:
             torch.cuda.set_rng_state(state["cuda_rng"])
     else:
         reference = load_checkpoint(args.eval_opponent, device)[0] if args.eval_opponent else deepcopy(model)
+    plan_search = model.config.plan is not None or reference.config.plan is not None or search.plan_prior_weight
+    if plan_search and args.backend == "rust":
+        parser.error("multicard planning in Gumbel-AZ uses --backend python")
+    try:
+        native = load_native("python" if plan_search else args.backend)
+    except RuntimeError as error:
+        parser.error(str(error))
     reference_weights = _cpu_weights(reference)
 
     metadata = argument_metadata(args, source, device)
@@ -348,7 +391,7 @@ def main(argv: list[str] | None = None) -> None:
     workers = min(args.num_workers, max(args.games_per_wave, args.eval_games))
     pool = (NativeGames(NativeBackend(native, catalog), workers, physics=model.config.physics_enabled)
             if native is not None else ParallelGames(catalog, workers, physics=model.config.physics_enabled,
-                                                       include_observations=True))
+                                                       include_observations=True, plan=model.config.plan))
     try:
         with ReplayRing(args.replay_capacity, mmap_path) as replay, pool:
             for wave in range(previous_wave + 1, args.waves + 1):

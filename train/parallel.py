@@ -52,7 +52,7 @@ class WorkerFailure:
     traceback: str
 
 
-def _worker(connection: Connection, catalog: Catalog, physics: bool, include_obs: bool) -> None:
+def _worker(connection: Connection, catalog: Catalog, physics: bool, include_obs: bool, plan) -> None:
     try:
         torch.set_num_threads(1)
         greedy = GreedyAgent()
@@ -70,7 +70,7 @@ def _worker(connection: Connection, catalog: Catalog, physics: bool, include_obs
                 if role == "greedy":
                     action = greedy.select_action(obs, mask)
                 else:
-                    tokens, legal = encode_observation(obs, mask, use_domain_physics=physics)
+                    tokens, legal = encode_observation(obs, mask, use_domain_physics=physics, plan=plan)
                     connection.send(Request(spec, seat, role, trace.timing(), tokens.numpy(), legal.numpy(),
                                             obs if include_obs else None, mask))
                     action = connection.recv()
@@ -93,13 +93,14 @@ def _worker(connection: Connection, catalog: Catalog, physics: bool, include_obs
 class ParallelGames:
     backend = None
 
-    def __init__(self, catalog: Catalog, workers: int, *, physics: bool, include_observations: bool = False) -> None:
+    def __init__(self, catalog: Catalog, workers: int, *, physics: bool, include_observations: bool = False, plan=None) -> None:
         if workers < 1:
             raise ValueError("worker count must be positive")
         self.workers = workers
         self.catalog = catalog
         self.physics = physics
         self.include_observations = include_observations
+        self.plan = plan
         self.processes = []
 
     def __enter__(self) -> "ParallelGames":
@@ -107,7 +108,8 @@ class ParallelGames:
         try:
             for _ in range(self.workers):
                 parent, child = context.Pipe()
-                process = context.Process(target=_worker, args=(child, self.catalog, self.physics, self.include_observations))
+                process = context.Process(target=_worker,
+                                          args=(child, self.catalog, self.physics, self.include_observations, self.plan))
                 process.start()
                 child.close()
                 self.processes.append((parent, process))

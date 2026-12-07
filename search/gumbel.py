@@ -7,6 +7,7 @@ from math import exp, isfinite, log
 from random import Random
 
 from agents.neural import NeuralAgent, NeuralDecision
+from features.plans import plan_position
 from engine import ACTION_COUNT, ActorObservation, LegalMask, WorldState
 
 
@@ -21,8 +22,11 @@ class SearchConfig:
     turn_depth: int | None = None
     c_visit: float = 50.0
     c_scale: float = 1.0
+    plan_prior_weight: float = 0.0
 
     def __post_init__(self) -> None:
+        if not isfinite(self.plan_prior_weight) or self.plan_prior_weight < 0:
+            raise ValueError("plan prior weight must be finite and nonnegative")
         if self.simulations < 1 or any(cap is not None and cap < 1
                                       for cap in (self.depth, self.candidates, self.turn_depth)):
             raise ValueError("search budgets and caps must be positive")
@@ -71,6 +75,19 @@ def _softmax(logits: dict[int, float]) -> dict[int, float]:
     weights = {action: exp(logit - offset) for action, logit in logits.items()}
     total = sum(weights.values())
     return {action: weight / total for action, weight in weights.items()}
+
+
+def _guided_priors(logits, obs, mask, weight, plan):
+    if not weight:
+        return _softmax(logits)
+    scores = {}
+    for candidate in plan_position(obs, mask, plan)[0].candidates:
+        action = candidate.route.first
+        scores[action] = max(scores.get(action, 0.0), candidate.score)
+    prior = _softmax({action: logit + weight * scores.get(action, 0.0) for action, logit in logits.items()})
+    # Reserve mass for actions the static beam did not cover.
+    floor = 0.05 / len(prior)
+    return {action: 0.95 * probability + floor for action, probability in prior.items()}
 
 
 @dataclass(slots=True)
@@ -209,7 +226,7 @@ class _Root:
         for _ in range(remaining):
             yield active
 
-    def simulate(self, action: int, frontier: dict[_Node, tuple[ActorObservation, LegalMask]]) -> _Path:
+    def simulate(self, action: int, frontier: dict[_Node, tuple[ActorObservation, LegalMask, float]]) -> _Path:
         request = self.request
         obs, config = request.observation, request.config
         world = WorldState.sample(obs, request.rng)
@@ -233,7 +250,7 @@ class _Root:
             child = history.nodes.get(observation)
             if child is None:
                 child = history.nodes[observation] = _Node()
-                frontier[child] = (observation, world.legal_mask())
+                frontier[child] = (observation, world.legal_mask(), config.plan_prior_weight)
             if (not child.edges or depth == config.depth or
                     world.turn - obs.turn == config.turn_depth):
                 path = _Path(edges, actor, child)
@@ -258,7 +275,15 @@ class _Root:
 def gumbel_search_batch(
     requests: Sequence[SearchRequest], agent: NeuralAgent, telemetry: Counter | None = None,
 ) -> list[SearchResult]:
-    roots = [_Root(request) for request in requests]
+    roots = []
+    for request in requests:
+        weight = request.config.plan_prior_weight
+        if weight:
+            logits = {a: log(max(request.policy.probabilities[a], 1e-30)) for a in request.mask.actions()}
+            prior = _guided_priors(logits, request.observation, request.mask, weight, agent.model.config.plan_config)
+            policy = replace(request.policy, probabilities=tuple(prior.get(a, 0.0) for a in range(ACTION_COUNT)))
+            request = replace(request, policy=policy)
+        roots.append(_Root(request))
     running = [(root, root.waves()) for root in roots]
     while running:
         frontier = {}
@@ -270,18 +295,21 @@ def gumbel_search_batch(
                 following.append((root, waves))
                 paths.extend(root.simulate(action, frontier) for action in actions)
         if frontier:
-            prediction = agent.predict_observations(list(frontier.values()))
+            prediction = agent.predict_observations([(obs, mask) for obs, mask, _ in frontier.values()])
             if telemetry is not None:
                 telemetry.update(leaf_batches=1, leaf_rows=len(frontier))
                 telemetry["max_leaf_batch"] = max(telemetry["max_leaf_batch"], len(frontier))
-            for (child, (_, mask)), logits, value in zip(
+            for (child, (obs, mask, weight)), logits, value in zip(
                 frontier.items(), prediction.logits.float().tolist(), prediction.value.tolist(), strict=True,
             ):
                 legal = tuple(mask.actions())
                 high = max(logits[action] for action in legal)
                 child.logits = {action: max(logits[action] - high, -70.0) for action in legal}
-                child.edges = {action: _Edge(prior=probability)
-                               for action, probability in _softmax(child.logits).items()}
+                prior = _guided_priors(child.logits, obs, mask, weight,
+                                       agent.model.config.plan_config if weight else None)
+                if weight:
+                    child.logits = {action: log(probability) for action, probability in prior.items()}
+                child.edges = {action: _Edge(prior=probability) for action, probability in prior.items()}
                 child.value = _value(value)
         for path in paths:
             path.backup()

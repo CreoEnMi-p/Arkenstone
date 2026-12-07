@@ -55,7 +55,7 @@ def _collect(catalog, model, args):
 
     started = perf_counter()
     with ParallelGames(catalog, min(args.num_workers, args.games), physics=model.config.physics_enabled,
-                       include_observations=True) as pool:
+                       include_observations=True, plan=model.config.plan) as pool:
         completed = pool.play(specs, choose)
     elapsed = perf_counter() - started
     examples, priors, values = [], [], []

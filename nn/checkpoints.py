@@ -33,3 +33,23 @@ def load_checkpoint(path: str | Path, device: str | torch.device = "cpu", *,
     if load_training_state and "training_state" in payload:
         metadata["training_state"] = payload["training_state"]
     return model.to(device).eval(), metadata
+
+
+def with_plans(model: ActorCritic, mode: str, cards: int, beam: int) -> ActorCritic:
+    """Keep all backbone tensors when initializing a plan ablation."""
+    from dataclasses import replace
+
+    config = replace(model.config, plan_mode=mode, plan_cards=cards, plan_beam=beam)
+    if config == model.config:
+        return model
+    extended = build_model(config).to(next(model.parameters()).device)
+    # A change of representation starts new plan adapters. The entity weights
+    # have identical keys and shapes across all three modes.
+    if config.plan_mode == model.config.plan_mode:
+        extended.load_state_dict(model.state_dict())
+    else:
+        backbone = {key: value for key, value in model.state_dict().items() if not key.startswith("plans.")}
+        missing, unexpected = extended.load_state_dict(backbone, strict=False)
+        if unexpected or any(not key.startswith("plans.") for key in missing):
+            raise ValueError("incompatible entity backbone")
+    return extended.eval()

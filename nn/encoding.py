@@ -6,6 +6,9 @@ from engine import Action, ActorObservation, LegalMask, Phase
 from engine.actions import MARKET_SLOTS, MAX_NOBLES, RESERVE_LIMIT
 from engine.catalog import COLORS
 from features.entities import extract_features
+from features.plans import PlanConfig
+
+from .plan_encoding import plan_rows
 
 MARKET_START = 0
 SELF_RESERVE_START = MARKET_SLOTS
@@ -38,7 +41,7 @@ def _estimated(value: int | None) -> float:
 
 
 def encode_observation(
-    obs: ActorObservation, legal_mask: LegalMask, *, use_domain_physics: bool,
+    obs: ActorObservation, legal_mask: LegalMask, *, use_domain_physics: bool, plan: PlanConfig | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if len(obs.players) != 2 or obs.viewer != obs.active_player or not legal_mask.bits:
         raise ValueError("encoding requires the active observation of a nonterminal two-player game")
@@ -99,4 +102,6 @@ def encode_observation(
         obs.turn / 100, obs.viewer == obs.first_player, target / 15, obs.consecutive_passes / 2,
         *(_scaled(obs.payment.tokens, 10) if obs.payment is not None else (0.0,) * 6),
     ))
+    if plan is not None:
+        rows.extend(plan_rows(obs, legal_mask, plan, RAW_WIDTH + PHYSICS_WIDTH, PLAYER_START))
     return torch.tensor(rows, dtype=torch.float32), torch.tensor(tuple(legal_mask), dtype=torch.bool)

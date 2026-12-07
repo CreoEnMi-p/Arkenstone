@@ -248,7 +248,8 @@ def main(argv: list[str] | None = None) -> None:
     device = configure_runtime(args, parser)
     catalog, source = load_catalog(args, parser)
     model = _optimizer_model(args, device, parser)
-    pool = ParallelGames(catalog, min(args.num_workers, args.games_per_update), physics=model.config.physics_enabled)
+    pool = ParallelGames(catalog, min(args.num_workers, args.games_per_update),
+                         physics=model.config.physics_enabled, plan=model.config.plan)
     with (pool if args.num_workers > 1 else nullcontext()) as parallel:
         _train(model, catalog, source, device, args, parallel)
 

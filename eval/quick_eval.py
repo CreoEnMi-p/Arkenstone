@@ -52,6 +52,7 @@ def quick_eval(
     search_batches = Counter()
     evaluators = {}
     game_telemetry = []
+    game_results = []
     def matches():
         for _ in range(games // 2):
             board_seed, policy_seed = random.getrandbits(64), random.getrandbits(64)
@@ -105,13 +106,19 @@ def quick_eval(
             seat["games"] += 1
             outcome = "draws" if not world.winners else "wins" if contender_seat in world.winners else "losses"
             seat[outcome] += 1
+            game_results.append({"board_seed": board_seed, "contender_seat": contender_seat,
+                                 "scores": list(world.scores), "outcome": outcome,
+                                 "score_diff": world.scores[contender_seat] - world.scores[1 - contender_seat],
+                                 "turns": world.turn})
             scores[first] += world.scores[contender_seat]
             scores[second] += world.scores[1 - contender_seat]
             turns += world.turn
             for label, policy in zip(labels, policies):
                 counts = getattr(policy, "telemetry", None)
                 if counts is not None:
+                    maximum = max(telemetry[label]["max_search_depth"], counts["max_search_depth"])
                     telemetry[label].update(counts)
+                    telemetry[label]["max_search_depth"] = maximum
                     game_telemetry.append({"board_seed": board_seed, "policy": label,
                                            "seat": labels.index(label), **dict(counts)})
 
@@ -128,6 +135,8 @@ def quick_eval(
             "endgame_trigger_rate": counts["endgame"] / total,
             "endgame_override_rate": counts["endgame_override"] / total,
             "gumbel_trigger_rate": counts["gumbel"] / total,
+            "mean_search_depth": counts["search_depth_sum"] / max(1, counts["search_simulations"]),
+            "max_search_depth": counts.get("max_search_depth", 0),
             "trigger_reasons": {key: count for key, count in counts.items() if key.startswith(("gate:", "tactic:"))},
         }
 
@@ -145,7 +154,7 @@ def quick_eval(
         "policy_ms_per_step": decision_ns / steps / 1e6,
         "amortized_policy_ms_per_step": policy_ns / steps / 1e6,
         **policies[primary], "policy_metrics": policies,
-        "game_telemetry": game_telemetry,
+        "game_telemetry": game_telemetry, "game_results": game_results,
         **({"mean_leaf_batch": search_batches["leaf_rows"] / search_batches["leaf_batches"],
             "max_leaf_batch": search_batches["max_leaf_batch"]} if search_batches["leaf_batches"] else {}),
     }
@@ -174,7 +183,10 @@ def benchmark_features(catalog: Catalog, seed: int, samples: int, backend=None) 
     return {"feature_samples": samples, "feature_ms_per_step": elapsed / samples / 1e6}
 
 
-def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace, parser: argparse.ArgumentParser):
+def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace, parser: argparse.ArgumentParser,
+                    *, plan_weight: float = 0.0):
+    if plan_weight and name != "hybrid":
+        parser.error("a plan prior weight requires a hybrid agent")
     if name in ("random", "greedy"):
         if checkpoint is not None:
             parser.error(f"{name} does not take a checkpoint")
@@ -199,7 +211,7 @@ def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace
         search = SearchConfig(args.simulations, args.search_depth, candidates=args.candidates,
                               turn_depth=args.turn_depth, value_weight=args.value_weight,
                               gumbel_scale=args.gumbel_scale, q_norm=args.q_norm,
-                              c_visit=args.c_visit, c_scale=args.c_scale)
+                              c_visit=args.c_visit, c_scale=args.c_scale, plan_prior_weight=plan_weight)
         gate = GateConfig(args.gate_entropy, args.gate_confidence, args.gate_threat_score,
                           args.gate_threat_probability, args.gate_disagreement)
         return lambda seed: HybridAgent(NeuralAgent(model, temperature=args.temperature, seed=seed, amp=args.amp), seed=seed,
@@ -233,6 +245,8 @@ def main() -> None:
     parser.add_argument("--candidates", type=int, help="Root width cap (default: all affordable by the budget)")
     parser.add_argument("--c-visit", type=float, default=50.0)
     parser.add_argument("--c-scale", type=float, default=1.0)
+    parser.add_argument("--plan-prior-weight-a", type=float, default=0.0)
+    parser.add_argument("--plan-prior-weight-b", type=float, default=0.0)
     parser.add_argument("--gumbel-scale", type=float, default=0.0)
     parser.add_argument("--value-weight", type=float, default=1.0)
     parser.add_argument("--q-norm", choices=("none", "minmax"), default="none")
@@ -261,8 +275,8 @@ def main() -> None:
     except RuntimeError as error:
         parser.error(str(error))
     backend = None if native is None else NativeBackend(native, catalog)
-    contender = _policy_factory(args.agent_a, args.checkpoint_a, args, parser)
-    opponent = _policy_factory(args.agent_b, args.checkpoint_b, args, parser)
+    contender = _policy_factory(args.agent_a, args.checkpoint_a, args, parser, plan_weight=args.plan_prior_weight_a)
+    opponent = _policy_factory(args.agent_b, args.checkpoint_b, args, parser, plan_weight=args.plan_prior_weight_b)
     names = (args.agent_a, args.agent_b)
     if names[0] == names[1]:
         names = (f"{names[0]}_a", f"{names[1]}_b")
@@ -271,6 +285,7 @@ def main() -> None:
     report["catalog"] = source
     report["backend"] = "rust" if backend is not None else "python"
     report["parallel_games"] = args.parallel_games
+    report["plan_prior_weights"] = [args.plan_prior_weight_a, args.plan_prior_weight_b]
     if args.feature_samples:
         report.update(benchmark_features(catalog, args.seed, args.feature_samples, backend))
     payload = json.dumps(report, indent=2) + "\n"
