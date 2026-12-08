@@ -332,3 +332,121 @@ def test_double_buffer_preserves_collection_and_replay_order(native, catalog):
             torch.testing.assert_close(getattr(a, field.name), getattr(b, field.name), rtol=0, atol=0)
         torch.testing.assert_close(policy_a, policy_b, rtol=0, atol=1e-5)
         assert torch.equal(mask_a, mask_b)
+
+
+def test_native_gate_and_greedy_match_python(native, catalogs):
+    from agents import GreedyAgent
+    from agents.neural import NeuralDecision
+    from engine import ACTION_COUNT
+    from search.gate import GateConfig, trigger_reasons
+
+    greedy = GreedyAgent()
+    rng = Random(664)
+    configs = (GateConfig(), GateConfig(0.0, 0.0, 7, 0.95, 1.0))
+    reached = set()
+    for catalog in catalogs:
+        backend = NativeBackend(native, catalog)
+        for seed in range(10):
+            world = WorldState.new(catalog, seed=seed, rules=Rules(target_points=8))
+            while world.winners is None:
+                obs = world.get_observation(world.active_player)
+                mask = world.legal_mask()
+                position = backend.pack(obs)
+                action = greedy.select_action(obs, mask)
+                assert position.greedy_action(mask.bits) == action
+                legal = tuple(mask.actions())
+                top = legal[seed % len(legal)]
+                probs = tuple((1 + (i == top)) / (len(legal) + 1) if mask[i] else 0
+                              for i in range(ACTION_COUNT))
+                decision = NeuralDecision(top, probs, rng.random() * 4, 0,
+                                          ((0, rng.random()), (0, rng.random())), 0)
+                for cfg in configs:
+                    expected = trigger_reasons(obs, mask, decision, cfg)
+                    actual = position.gate_reasons(
+                        mask.bits, probs, decision.entropy, decision.horizon_probabilities[1][1],
+                        (cfg.entropy_threshold, cfg.confidence_threshold, cfg.threat_score,
+                         cfg.threat_probability, cfg.disagreement_gap),
+                    )
+                    assert tuple(actual) == expected
+                    reached.update(actual)
+                world.step(action)
+    assert reached == {"uncertainty", "opponent_threat", "disagreement"}
+
+
+def test_lazy_determinizations_follow_python_rules_without_exposing_hidden_cards(native, catalog):
+    from engine.state import ReservedCard
+
+    backend = NativeBackend(native, catalog)
+    world = WorldState.new(catalog, seed=7)
+    world.step(Action.RESERVE_DECK)
+    obs = world.get_observation(world.active_player)
+    position = backend.pack(obs)
+    unseen = {card for card in world.decks[0]} | {world.players[0].reserves[0].card}
+    seen = set()
+    draw = Action.RESERVE_MARKET
+    for seed in range(64):
+        first = position.sample_lazy(seed)
+        second = position.sample_lazy(seed)
+        assert backend.unpack(first.observation(obs.viewer)) == obs
+        hidden = backend.unpack(first.observation(0)).players[0].reserves[0].card
+        assert hidden in unseen
+        first.step(draw)
+        second.step(draw)
+        actual = backend.unpack(first.observation(first.active_player))
+        assert backend.unpack(second.observation(second.active_player)) == actual
+        refill = actual.market[0]
+        assert refill in unseen and refill != hidden
+        seen.add((hidden, refill))
+
+        expected = WorldState.sample(obs, Random(seed))
+        expected.players[0].reserves[0] = ReservedCard(hidden, True)
+        expected.decks[0] = sorted(unseen - {hidden, refill}, key=lambda card: card.id) + [refill]
+        expected.step(draw)
+        assert actual == expected.get_observation(expected.active_player)
+        assert first.legal_mask() == expected.legal_mask().bits
+        assert first.inventory_is_valid()
+    assert len(seen) > 32
+
+
+@pytest.mark.parametrize("search_rng", ["mt19937", "xoshiro"])
+def test_quick_eval_native_hybrid_and_greedy_do_not_unpack(native, catalog, monkeypatch, search_rng):
+    from agents import GreedyAgent
+    from agents.hybrid import HybridAgent
+    from agents.neural import NeuralAgent
+    from eval.quick_eval import quick_eval
+    from nn.models import ModelConfig, build_model
+    from search.gate import GateConfig
+    from search.gumbel import SearchConfig
+
+    backend = NativeBackend(native, catalog)
+    model = build_model(ModelConfig(d_model=16, n_layers=1, use_domain_physics=False))
+    monkeypatch.setattr(backend, "unpack", lambda _: pytest.fail("unexpected Python observation"))
+    backend.profile = Counter()
+    report = quick_eval(
+        catalog, games=2, seed=19, backend=backend, search_rng=search_rng, names=("hybrid", "greedy"),
+        contender=lambda seed: HybridAgent(
+            NeuralAgent(model), seed=seed, gate=GateConfig(confidence_threshold=1, threat_score=0),
+            search=SearchConfig(simulations=4, depth=2, determinization_pool=2),
+        ),
+        opponent=lambda _: GreedyAgent(),
+    )
+    assert report["endgame_trigger_rate"] > 0
+    assert report["gumbel_trigger_rate"] > 0
+    assert backend.profile["unpack_count"] == 0
+    assert all(backend.profile[stage] > 0 for stage in ("determination_cpu", "step_cpu", "infoset_cpu"))
+
+
+def test_quick_eval_unpacks_for_a_python_policy(native, catalog):
+    from agents import GreedyAgent
+    from engine import ActorObservation
+    from eval.quick_eval import quick_eval
+
+    class PythonPolicy(GreedyAgent):
+        def select_action(self, obs, mask):
+            assert isinstance(obs, ActorObservation)
+            return super().select_action(obs, mask)
+
+    backend = NativeBackend(native, catalog)
+    backend.profile = Counter()
+    report = quick_eval(catalog, games=2, backend=backend, contender=lambda _: PythonPolicy())
+    assert 0 < backend.profile["unpack_count"] < report["micro_steps"]

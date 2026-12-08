@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from random import Random
 
 from engine import ACTION_COUNT, ActorObservation, LegalMask
-from search.endgame import private_finish_cards, solve_endgame
+from search.endgame import Tactic, private_finish_cards, solve_endgame
 from search.gate import GateConfig, near_endgame, trigger_reasons
 from search.gumbel import SearchConfig, SearchResult, gumbel_search
 
@@ -54,16 +54,26 @@ class HybridAgent:
         result = gumbel_search(obs, mask, policy, self.neural, self.rng, self.search)
         return self.finish_search(result, planned)
 
-    def plan(self, obs: ActorObservation, mask: LegalMask, policy: NeuralDecision) -> HybridDecision | tuple[str, ...]:
+    def plan(self, obs: ActorObservation | None, mask: LegalMask, policy: NeuralDecision, *,
+             native_position=None) -> HybridDecision | tuple[str, ...]:
         self.telemetry["decisions"] += 1
         if self.mode == "system1" or mask.bits.bit_count() == 1:
             return HybridDecision(policy.action, policy.probabilities, policy.value)
         # A reserved finish must remain eligible for proof after a micro-step
         # or an opponent turn even if the learned horizon probability drops.
-        attempted = self.endgame_enabled and (near_endgame(obs, policy, self.gate) or bool(private_finish_cards(obs)))
+        attempted = False
+        horizon = tuple(head[1] for head in policy.horizon_probabilities)
+        if self.endgame_enabled:
+            attempted = (near_endgame(obs, policy, self.gate) or bool(private_finish_cards(obs))
+                         if native_position is None else
+                         native_position.endgame_candidate(horizon, self.gate.threat_score, self.gate.threat_probability))
         if attempted:
             self.telemetry["endgame"] += 1
-            tactic = solve_endgame(obs, mask)
+            if native_position is None:
+                tactic = solve_endgame(obs, mask)
+            else:
+                result = native_position.solve_endgame(mask.bits)
+                tactic = Tactic(*result) if result is not None else None
             if tactic is not None:
                 self.telemetry.update(("system2", "endgame_override", f"tactic:{tactic.reason}"))
                 probs = tuple(float(action == tactic.action) for action in range(ACTION_COUNT))
@@ -73,7 +83,15 @@ class HybridAgent:
         if self.mode == "always":
             reasons = ("always",)
         elif self.mode == "gated":
-            reasons = trigger_reasons(obs, mask, policy, self.gate)
+            if native_position is None:
+                reasons = trigger_reasons(obs, mask, policy, self.gate)
+            else:
+                config = self.gate
+                reasons = tuple(native_position.gate_reasons(
+                    mask.bits, policy.probabilities, policy.entropy, horizon[1],
+                    (config.entropy_threshold, config.confidence_threshold, config.threat_score,
+                     config.threat_probability, config.disagreement_gap),
+                ))
         if attempted or reasons:
             self.telemetry["system2"] += 1
         if reasons:

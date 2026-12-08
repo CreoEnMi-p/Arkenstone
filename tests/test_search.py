@@ -10,6 +10,7 @@ from agents.hybrid import HybridAgent
 from agents.neural import NeuralAgent, NeuralDecision
 from engine import ACTION_COUNT, Action, Card, Catalog, LegalMask, Noble, Phase, Rules, WorldState
 from engine.actions import TAKE_SETS
+from engine.native import NativeBackend, load_native
 from engine.state import ReservedCard
 from nn.models import ModelConfig, Prediction, build_model
 import search.gumbel as mcts
@@ -44,7 +45,17 @@ def _position(cards, scores, *, first=0, nobles=()):
 
 
 def _solve(world):
-    return solve_endgame(world.get_observation(world.active_player), world.legal_mask())
+    obs, mask = world.get_observation(world.active_player), world.legal_mask()
+    expected = solve_endgame(obs, mask)
+    native = load_native("auto")
+    if native is not None:
+        position = NativeBackend(native, obs.catalog).pack(obs)
+        for proven_only in (False, True):
+            tactic = solve_endgame(obs, mask, proven_only=True) if proven_only else expected
+            assert position.solve_endgame(mask.bits, proven_only=proven_only) == (
+                None if tactic is None else (tactic.action, tactic.reason)
+            )
+    return expected
 
 
 @pytest.mark.parametrize("first", [0, 1])
