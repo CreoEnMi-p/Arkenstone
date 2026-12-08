@@ -60,6 +60,7 @@ def main():
     args.fast_simulations = args.simulations
     args.deep_fraction = 1.0
     args.endgame = False
+    args.double_buffer = False
     with ParallelGames(catalog, min(args.workers, args.train_games), physics=initial.config.physics_enabled,
                        include_observations=True, plan=plans) as pool:
         episodes, collection = _collect(pool, initial, args, teacher_search, Random(args.seed))

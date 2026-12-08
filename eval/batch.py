@@ -3,7 +3,7 @@
 from collections import defaultdict
 
 
-def choose_batch(cases, backend, telemetry, evaluators):
+def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False):
     actions = [None] * len(cases)
     groups = defaultdict(list)
     for index, (policy, obs, mask, _) in enumerate(cases):
@@ -19,8 +19,9 @@ def choose_batch(cases, backend, telemetry, evaluators):
 
     from agents.hybrid import HybridAgent, HybridDecision
     from nn.models import Prediction
+    from nn.native_inference import NativeEvaluator
     from search.gumbel import SearchRequest, gumbel_search_batch
-    from search.gumbel_native import NativeLeafEvaluator, native_search_batch
+    from search.gumbel_native import native_search_batch
 
     for key, group in groups.items():
         scorer = group[0][1]
@@ -33,7 +34,12 @@ def choose_batch(cases, backend, telemetry, evaluators):
         else:
             tokens, masks = backend.encode([position for *_, position in rows],
                                             [mask for _, _, mask, _ in rows], scorer.model.config.physics_enabled)
-            prediction = scorer.predict_batch(torch.from_numpy(tokens), torch.from_numpy(masks))
+            if key not in evaluators:
+                evaluators[key] = NativeEvaluator(scorer)
+            if all(neural.temperature == 0 for _, neural in group):
+                prediction = evaluators[key].predict_root(tokens, masks)
+            else:
+                prediction = scorer.predict_batch(torch.from_numpy(tokens), torch.from_numpy(masks))
         pending = []
         for row, (index, neural) in enumerate(group):
             policy, obs, mask, position = cases[index]
@@ -53,10 +59,9 @@ def choose_batch(cases, backend, telemetry, evaluators):
             if python:
                 results = gumbel_search_batch(requests, scorer, telemetry)
             else:
-                if key not in evaluators:
-                    evaluators[key] = NativeLeafEvaluator(scorer)
                 results = native_search_batch(backend, [position for _, _, _, position, _ in pending],
-                                              requests, scorer, telemetry, evaluator=evaluators[key])
+                                              requests, scorer, telemetry, evaluator=evaluators[key],
+                                              double_buffer=double_buffer)
             for (index, policy, reasons, _, _), result in zip(pending, results, strict=True):
                 actions[index] = policy.finish_search(result, reasons).action
     return actions

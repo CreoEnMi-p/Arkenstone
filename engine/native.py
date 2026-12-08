@@ -2,11 +2,13 @@
 
 from importlib import import_module
 from random import Random
+from time import perf_counter_ns
 
 from .actions import LegalMask
 from .state import ActorObservation, Payment, Phase, PlayerObservation, ReserveObservation, Rules
 
 BACKENDS = ("auto", "rust", "python")
+NATIVE_API_VERSION = 2
 _PHASES = tuple(Phase)
 _PHASE_INDEX = {phase: index for index, phase in enumerate(_PHASES)}
 
@@ -14,25 +16,34 @@ _PHASE_INDEX = {phase: index for index, phase in enumerate(_PHASES)}
 def add_backend_arg(parser) -> None:
     parser.add_argument("--backend", choices=BACKENDS, default="auto",
                         help="Use the native extension when installed (explicit rust requires it)")
+    parser.add_argument("--rust-threads", type=int, help="Rayon worker threads for native encoding and search")
 
 
 def load_native(backend):
     if backend == "python":
         return None
     try:
-        return import_module("_arkenstone_native")
+        module = import_module("_arkenstone_native")
     except ModuleNotFoundError as exc:
         if exc.name != "_arkenstone_native":
             raise
         if backend == "rust":
             raise RuntimeError("Rust backend is missing. Install it with python -m pip install ./rust") from exc
         return None
+    if getattr(module, "API_VERSION", None) == NATIVE_API_VERSION:
+        return module
+    if backend == "rust":
+        raise RuntimeError("Rust backend API is out of date. Update it with python -m pip install --upgrade ./rust")
+    return None
 
 
 class NativeBackend:
-    def __init__(self, module, catalog):
+    def __init__(self, module, catalog, threads=None):
         self.module = module
         self.catalog = catalog
+        self.profile = None
+        if threads is not None:
+            module.configure_threads(threads)
         self._cards = {card.id: index for index, card in enumerate(catalog.cards)}
         self._nobles = {noble.id: index for index, noble in enumerate(catalog.nobles)}
         self._catalog = module.NativeCatalog(
@@ -63,6 +74,7 @@ class NativeBackend:
         return self.module.NativeObservation(self._catalog, (board, players))
 
     def unpack(self, observation):
+        start = perf_counter_ns() if self.profile is not None else None
         (target, bank, market, deck_sizes, nobles, (viewer, first, active, turn),
          phase, payment, passes, winners), players = observation.to_wire()
         cards, nobles_by_id = self.catalog.cards, self.catalog.nobles
@@ -72,13 +84,17 @@ class NativeBackend:
                   for level, card, hidden in reserves),
             tuple(nobles_by_id[index] for index in claimed), score,
         ) for tokens, bonuses, purchased, reserves, claimed, score in players)
-        return ActorObservation(
+        result = ActorObservation(
             self.catalog, Rules(len(views), target), viewer, active, first, turn, _PHASES[phase],
             tuple(cards[index] if index is not None else None for index in market), tuple(deck_sizes),
             tuple(nobles_by_id[index] if index is not None else None for index in nobles),
             tuple(bank), views, None if payment is None else Payment(payment[0], tuple(payment[1])),
             passes, None if winners is None else tuple(winners),
         )
+        if start is not None:
+            self.profile["unpack_wall"] += perf_counter_ns() - start
+            self.profile["unpack_count"] += 1
+        return result
 
     def sample(self, obs, rng):
         version, state, gaussian = rng.getstate()
@@ -87,8 +103,12 @@ class NativeBackend:
         return NativeWorld(self, world, obs.rules)
 
     def encode(self, observations, masks, physics):
+        start = perf_counter_ns() if self.profile is not None else None
         positions = [(obs, mask.bits) for obs, mask in zip(observations, masks, strict=True)]
-        return self.module.encode_batch(positions, physics)
+        arrays = self.module.encode_batch(positions, physics)
+        if start is not None:
+            self.profile["root_encoding_wall"] += perf_counter_ns() - start
+        return arrays
 
 
 class NativeWorld:

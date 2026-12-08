@@ -1,6 +1,6 @@
 [package]
 name = "arkenstone-native"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 
@@ -12,6 +12,8 @@ crate-type = ["cdylib", "rlib"]
 numpy = "0.23"
 pyo3 = { version = "0.23", features = ["abi3-py311"] }
 rayon = "1.10"
+rustc-hash = "2"
+smallvec = { version = "1", features = ["const_generics"] }
 
 [features]
 extension-module = ["pyo3/extension-module"]

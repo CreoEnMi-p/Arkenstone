@@ -37,7 +37,7 @@ def test_batch_latency_measures_the_full_wait_and_reports_amortized_cost_separat
         now += 1
         return value
 
-    def choose(cases, *_):
+    def choose(cases, *_, **_options):
         nonlocal now
         assert len(cases) == 2
         now += 79_999_999

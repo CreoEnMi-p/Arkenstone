@@ -13,22 +13,42 @@ use random::Random;
 use rayon::prelude::*;
 use search::{Config, ConfigWire, Leaf, Root, SearchResult};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 fn invalid(message: &'static str) -> PyErr {
     PyValueError::new_err(message)
 }
 
+static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+
 fn pool() -> &'static rayon::ThreadPool {
-    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(8);
-        rayon::ThreadPoolBuilder::new()
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().build().expect("Rayon pool"))
+}
+
+#[pyfunction]
+fn configure_threads(threads: usize) -> PyResult<usize> {
+    if threads == 0 {
+        return Err(invalid("Rust thread count must be positive"));
+    }
+    if POOL.get().is_none() {
+        let configured = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
-            .expect("Rayon pool")
-    })
+            .map_err(|error| PyRuntimeError::new_err(error.to_string()))?;
+        let _ = POOL.set(configured);
+    }
+    let active = pool().current_num_threads();
+    if active != threads {
+        return Err(PyRuntimeError::new_err(format!(
+            "Rust pool already uses {active} threads"
+        )));
+    }
+    Ok(active)
+}
+
+#[pyfunction]
+fn rust_threads() -> usize {
+    pool().current_num_threads()
 }
 
 type CardWire = (u64, usize, i64, usize, Colors);
@@ -92,7 +112,7 @@ impl NativeObservation {
             pos.bank,
             pos.market,
             obs.deck_sizes,
-            pos.nobles.clone(),
+            pos.nobles.to_vec(),
             (obs.viewer, pos.first, pos.active, pos.turn),
             pos.phase as usize,
             pos.payment.map(|payment| (payment.action, payment.tokens)),
@@ -111,9 +131,9 @@ impl NativeObservation {
                 (
                     player.tokens,
                     player.bonuses,
-                    player.purchased.clone(),
+                    player.purchased.to_vec(),
                     reserves,
-                    player.nobles.clone(),
+                    player.nobles.to_vec(),
                     player.score,
                 )
             })
@@ -195,9 +215,9 @@ impl NativeObservation {
             checked.push(Player {
                 tokens,
                 bonuses,
-                purchased,
+                purchased: purchased.into(),
                 reserves,
-                nobles,
+                nobles: nobles.into(),
                 score,
             });
         }
@@ -211,8 +231,8 @@ impl NativeObservation {
             target,
             bank,
             market,
-            nobles,
-            players: checked,
+            nobles: nobles.into(),
+            players: checked.into(),
             first,
             active,
             turn,
@@ -231,6 +251,39 @@ impl NativeObservation {
 
     fn to_wire(&self) -> ObservationWire {
         self.wire()
+    }
+
+    #[getter]
+    fn target_points(&self) -> i64 {
+        self.0.position.target
+    }
+
+    fn proven_win_candidate(&self) -> bool {
+        let pos = &self.0.position;
+        let player = &pos.players[self.0.viewer];
+        let reserved = player
+            .reserves
+            .iter()
+            .filter_map(|r| r.card)
+            .map(|card| self.0.catalog.cards[card].points);
+        let market = pos
+            .market
+            .iter()
+            .flatten()
+            .map(|&card| self.0.catalog.cards[card].points);
+        let card_points = market.chain(reserved.clone()).max().unwrap_or_default();
+        let noble_points = pos
+            .nobles
+            .iter()
+            .flatten()
+            .map(|&noble| self.0.catalog.nobles[noble].points)
+            .max()
+            .unwrap_or_default();
+        player.score + card_points + noble_points >= pos.target
+            || (self.0.viewer != pos.first
+                && reserved
+                    .into_iter()
+                    .any(|points| player.score + points >= pos.target))
     }
 
     fn sample(&self, random_state: Vec<u32>) -> PyResult<(NativeWorld, Vec<u32>)> {
@@ -369,11 +422,10 @@ fn encode_batch<'py>(
     positions: Vec<(Py<NativeObservation>, Mask)>,
     physics: bool,
 ) -> PyResult<BatchArrays<'py>> {
-    let owned: Vec<_> = positions
-        .into_iter()
-        .map(|(obs, mask)| (obs.get().0.clone(), mask))
+    let rows: Vec<_> = positions
+        .iter()
+        .map(|(obs, mask)| (&obs.get().0, *mask))
         .collect();
-    let rows: Vec<_> = owned.iter().map(|(obs, mask)| (obs, *mask)).collect();
     if rows.iter().any(|&(obs, mask)| {
         obs.position.players.len() != 2
             || obs.viewer != obs.position.active
@@ -401,6 +453,7 @@ struct SearchBatch {
     roots: Vec<Root>,
     leaves: Vec<Vec<Leaf>>,
     physics: bool,
+    encoding_ns: Option<u64>,
 }
 
 impl SearchBatch {
@@ -426,7 +479,12 @@ impl SearchBatch {
                 .map(|leaf| (&leaf.observation, leaf.mask))
                 .collect();
             if !rows.is_empty() {
-                return Ok(Some(encode_rows(&rows, self.physics)));
+                let start = self.encoding_ns.is_some().then(Instant::now);
+                let output = encode_rows(&rows, self.physics);
+                if let (Some(start), Some(total)) = (start, &mut self.encoding_ns) {
+                    *total += start.elapsed().as_nanos() as u64;
+                }
+                return Ok(Some(output));
             }
             self.apply(&[], &[])?;
         }
@@ -452,19 +510,25 @@ impl SearchBatch {
 #[pymethods]
 impl SearchBatch {
     #[new]
-    fn new(requests: Vec<SearchWire>, physics: bool) -> PyResult<Self> {
+    #[pyo3(signature = (requests, physics, profiling=false))]
+    fn new(requests: Vec<SearchWire>, physics: bool, profiling: bool) -> PyResult<Self> {
         let mut roots = Vec::with_capacity(requests.len());
         for (obs, mask, policy, value, random_state, config) in requests {
             let obs = obs.get().0.clone();
             let random = Random::from_state(random_state).map_err(invalid)?;
             let config = Config::try_from(config).map_err(invalid)?;
             search::validate_root_legality(&obs, mask, &random).map_err(invalid)?;
-            roots.push(Root::new(obs, mask, &policy, value, random, config).map_err(invalid)?);
+            let mut root = Root::new(obs, mask, &policy, value, random, config).map_err(invalid)?;
+            if profiling {
+                root.enable_profiling();
+            }
+            roots.push(root);
         }
         Ok(Self {
             roots,
             leaves: Vec::new(),
             physics,
+            encoding_ns: profiling.then_some(0),
         })
     }
 
@@ -500,14 +564,32 @@ impl SearchBatch {
             .map(|root| root.result().map_err(PyRuntimeError::new_err))
             .collect()
     }
+
+    fn timings_ns(&self) -> (u64, u64, u64, u64) {
+        let mut summed = [0; 3];
+        for root in &self.roots {
+            for (total, sample) in summed.iter_mut().zip(root.timings()) {
+                *total += sample;
+            }
+        }
+        (
+            summed[0],
+            summed[1],
+            summed[2],
+            self.encoding_ns.unwrap_or_default(),
+        )
+    }
 }
 
 #[pymodule]
 fn _arkenstone_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("API_VERSION", 2)?;
     module.add_class::<NativeCatalog>()?;
     module.add_class::<NativeObservation>()?;
     module.add_class::<NativeWorld>()?;
     module.add_class::<SearchBatch>()?;
     module.add_function(wrap_pyfunction!(encode_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(configure_threads, module)?)?;
+    module.add_function(wrap_pyfunction!(rust_threads, module)?)?;
     Ok(())
 }
