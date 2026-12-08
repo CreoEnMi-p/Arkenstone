@@ -245,7 +245,7 @@ def test_compiled_pool_trains_resumes_and_exports_ema(backend, cuda_compile, tmp
         "--smoke", "--backend", "rust", "--device", "cuda", "--amp", "--compile", "--pool-slots", "3",
         "--inference-batch", "8", "--c-scale", "0.2", "--determinization-pool", "8", "--games-per-wave", "3",
         "--warmup-games", "1", "--batch-size", "32", "--fast-simulations", "2", "--deep-simulations", "4",
-        "--eval-every", "2", "--eval-simulations", "1", "--no-final-eval", "--output-dir", str(tmp_path),
+        "--eval-every", "2", "--eval-simulations", "16", "--no-final-eval", "--output-dir", str(tmp_path),
         "--replay-mmap", str(tmp_path / "replay"), "--rust-threads", str(backend.module.rust_threads()),
     ]
     main([*common, "--preset", "compact", "--training-signals", "--opp-policy-weight", "0.1",
