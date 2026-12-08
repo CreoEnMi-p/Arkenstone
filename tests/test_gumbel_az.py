@@ -1,14 +1,15 @@
 import json
 from fractions import Fraction
+from pathlib import Path
 
 import pytest
 
 torch = pytest.importorskip("torch")
 
-from nn.checkpoints import load_checkpoint
-from nn.models import Prediction
+from nn.checkpoints import load_checkpoint, save_checkpoint
+from nn.models import ModelConfig, Prediction, build_model
 from train.data import Batch
-from train.gumbel_az import _losses, main
+from train.gumbel_az import _losses, _parse, _prune_waves, _selection_score, main
 from train.replay import ReplayCredit, ReplayRing
 
 
@@ -55,7 +56,7 @@ def test_replay_credit_carries_fractions_in_sample_units():
     assert resumed.earn(3) == 2 and resumed.balance == Fraction(1, 4)
 
 
-def test_resume_restores_model_optimizer_and_rng_while_rebuilding_replay(tmp_path):
+def test_resume_restores_model_optimizer_and_rng_while_rebuilding_replay(tmp_path, capsys, monkeypatch):
     first, resumed = tmp_path / "first", tmp_path / "resume"
     options = ["--smoke", "--arch", "mlp", "--games-per-wave", "2", "--num-workers", "2",
                "--warmup-games", "2", "--batch-size", "16", "--replay-ratio", "0.75",
@@ -79,5 +80,79 @@ def test_resume_restores_model_optimizer_and_rng_while_rebuilding_replay(tmp_pat
     assert row["selection"]["seed"] == saved["progress"][0]["selection"]["seed"]
     _, best = load_checkpoint(resumed / "best.pt")
     assert best["training"]["wave"] in (1, 2)
+    _, archive = load_checkpoint(resumed / "wave-0002.pt", load_training_state=True)
+    assert archive["training"]["wave"] == 2 and "training_state" not in archive
+    assert (first / "wave-0001.pt").is_file()
     log = json.loads((resumed / "gumbel_az.json").read_text())
     assert len(log["waves"]) == 2 and set(row["selection"]["opponents"]) == {"greedy", "reference"}
+
+    def unexpected_pool(*args, **kwargs):
+        pytest.fail("conflicting output should be rejected before starting training")
+
+    monkeypatch.setattr("train.gumbel_az.ParallelGames", unexpected_pool)
+    cases = [(first / "last.pt", resumed, "already contains Gumbel-AZ outputs")]
+    for name, message in (("wave-0002.pt", "numbered snapshots newer"),
+                          ("gumbel_az.json", "records training beyond")):
+        output = tmp_path / Path(name).stem
+        output.mkdir()
+        old = output / "last.pt"
+        old.write_bytes((first / "last.pt").read_bytes())
+        (output / name).write_bytes((resumed / name).read_bytes())
+        cases.append((old, output, message))
+
+    for checkpoint, output, message in cases:
+        before = {path.name: path.read_bytes() for path in output.iterdir()}
+        with pytest.raises(SystemExit) as error:
+            main([*options, "--backend", "python", "--waves", "3",
+                  "--resume", str(checkpoint), "--output-dir", str(output)])
+        assert error.value.code == 2
+        assert message in capsys.readouterr().err
+        assert {path.name: path.read_bytes() for path in output.iterdir()} == before
+
+
+def test_fresh_checkpoint_run_rejects_output_with_old_numbered_snapshots(tmp_path, capsys, monkeypatch):
+    def unexpected_pool(*args, **kwargs):
+        pytest.fail("conflicting output should be rejected before starting training")
+
+    monkeypatch.setattr("train.gumbel_az.ParallelGames", unexpected_pool)
+    model = build_model(ModelConfig(architecture="mlp", hidden=8))
+    initial = tmp_path / "initial.pt"
+    save_checkpoint(initial, model, seed=42, training={})
+    output = tmp_path / "occupied"
+    output.mkdir()
+    names = ("wave-0098.pt", "wave-0099.pt", "wave-0100.pt")
+    for name in names:
+        (output / name).write_text(name, encoding="utf-8")
+
+    with pytest.raises(SystemExit) as error:
+        main(["--smoke", "--backend", "python", "--checkpoint", str(initial), "--output-dir", str(output)])
+
+    assert error.value.code == 2
+    assert "a new --output-dir" in capsys.readouterr().err
+    assert {p.name: p.read_text(encoding="utf-8") for p in output.iterdir()} == {name: name for name in names}
+
+
+def test_keep_last_prunes_only_old_numbered_wave_files(tmp_path):
+    _, args, _ = _parse(["--output-dir", str(tmp_path)])
+    names = ("wave-0007.pt", "wave-0008.pt", "wave-9998.pt", "wave-9999.pt", "wave-10000.pt")
+    protected = ("best.pt", "last.pt", "wave-3.pt", "wave-00017.pt", "wave-0001.pt.tmp", "wave-notes.pt")
+    for name in (*names, *protected):
+        (tmp_path / name).write_text(name)
+    (tmp_path / "wave-9997.pt").mkdir()
+    _prune_waves(tmp_path, args.keep_last)
+    assert not any((tmp_path / name).exists() for name in names[:2])
+    for name in (*names[2:], *protected):
+        assert (tmp_path / name).read_text() == name
+    assert (tmp_path / "wave-9997.pt").is_dir()
+
+
+def test_reference_weight_can_reverse_greedy_specialist_preference():
+    def evaluation(greedy, reference):
+        return {"opponents": {"greedy": {"mean_outcome": greedy, "mean_score_diff": 1.0},
+                              "reference": {"mean_outcome": reference, "mean_score_diff": 2.0}}}
+
+    greedy_specialist = evaluation(1, -0.5)
+    stronger_against_reference = evaluation(0, 0.25)
+    assert _selection_score(greedy_specialist) == (0.5, 3)
+    assert _selection_score(greedy_specialist) > _selection_score(stronger_against_reference)
+    assert _selection_score(greedy_specialist, 0.8) < _selection_score(stronger_against_reference, 0.8)

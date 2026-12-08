@@ -52,11 +52,15 @@ class NativeBackend:
         )
 
     def world(self, seed, rules=Rules(), first_player=0):
+        if rules.splendor_zero_v1:
+            raise ValueError("Splendor-Zero V1 rules require the Python engine")
         world = self.module.NativeWorld(self._catalog, Random(seed).getstate()[1], rules.player_count,
                                         rules.target_points, first_player)
         return NativeWorld(self, world, rules)
 
     def pack(self, obs):
+        if obs.rules.splendor_zero_v1:
+            raise ValueError("Splendor-Zero V1 rules require the Python engine")
         board = (
             obs.rules.target_points, obs.bank,
             [self._cards[c.id] if c is not None else None for c in obs.market], obs.deck_sizes,

@@ -6,9 +6,11 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from fractions import Fraction
 from hashlib import sha256
+import json
 from math import cos, isfinite, pi
 from pathlib import Path
 from random import Random
+import re
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
@@ -266,9 +268,59 @@ def _cpu_weights(model):
     return {name: value.detach().to(device="cpu", copy=True) for name, value in model.state_dict().items()}
 
 
-def _selection_score(evaluation):
-    scores = evaluation["opponents"].values()
-    return sum(score["mean_outcome"] for score in scores), sum(score["mean_score_diff"] for score in scores)
+def _selection_score(evaluation, reference_weight=0.5):
+    opponents = evaluation["opponents"]
+    greedy, reference = opponents["greedy"], opponents["reference"]
+    # Equal weights retain the scale persisted by older resumable checkpoints.
+    return tuple(2 * (1 - reference_weight) * greedy[metric] + 2 * reference_weight * reference[metric]
+                 for metric in ("mean_outcome", "mean_score_diff"))
+
+
+def _numbered_waves(directory):
+    for path in directory.glob("wave-*.pt"):
+        match = re.fullmatch(r"wave-([0-9]{4,})\.pt", path.name)
+        if match and path.is_file():
+            wave = int(match[1])
+            if path.name == f"wave-{wave:04d}.pt":
+                yield wave, path
+
+
+def _prune_waves(directory, keep_last):
+    for _, path in sorted(_numbered_waves(directory), reverse=True)[keep_last:]:
+        path.unlink()
+
+
+def _validate_output(parser, args, previous_wave):
+    directory = args.output_dir
+    last = directory / "last.pt"
+    log = directory / "gumbel_az.json"
+    numbered = list(_numbered_waves(directory))
+    if not numbered and not any(path.exists() for path in
+                                (last, log, directory / "best.pt", directory / "final_eval.json")):
+        return
+    if args.resume is None or args.resume.resolve() != last.resolve():
+        parser.error(f"{directory} already contains Gumbel-AZ outputs. "
+                     "Choose a new --output-dir or resume its last.pt.")
+    if any(wave > previous_wave for wave, _ in numbered):
+        parser.error(f"{directory} contains numbered snapshots newer than resume wave {previous_wave}. "
+                     "Choose a new --output-dir.")
+    if log.is_file():
+        try:
+            history = json.loads(log.read_text(encoding="utf-8"))["waves"]
+            newer_log = bool(history) and history[-1]["wave"] > previous_wave
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"Cannot verify the training log in {directory}: {error}. Choose a new --output-dir.")
+        if newer_log:
+            parser.error(f"{directory} records training beyond resume wave {previous_wave}. "
+                         "Choose a new --output-dir.")
+
+
+def _restore_best(path, model, seed, entry, weights):
+    training = {"stage": "gumbel_az", "wave": entry["wave"], "selection": entry["selection"]}
+    saved = torch.load(path, map_location="cpu", weights_only=True) if path.is_file() else {}
+    if saved.get("seed") != seed or saved.get("training") != training:
+        model.load_state_dict(weights)
+        save_checkpoint(path, model, seed=seed, training=training)
 
 
 def _parse(argv):
@@ -287,6 +339,9 @@ def _parse(argv):
     initialization.add_argument("--checkpoint", type=Path, help="Initialize from existing BC, PPO or AZ weights")
     initialization.add_argument("--resume", type=Path, help="Continue a previous Gumbel-AZ last.pt")
     parser.add_argument("--eval-opponent", type=Path, help="Frozen historical checkpoint (default: initial weights)")
+    parser.add_argument("--reference-weight", type=float, default=0.5,
+                        help="Fraction of selection weight assigned to the reference instead of Greedy")
+    parser.add_argument("--keep-last", type=int, default=3, help="Number of numbered wave checkpoints to keep")
     parser.add_argument("--replay-mmap", type=Path, help="Directory for a temporary memory-mapped replay")
     parser.add_argument("--replay-capacity", type=int, default=500_000)
     parser.add_argument("--replay-ratio", type=float, default=2.0, help="Sampled replay positions per new position")
@@ -325,6 +380,8 @@ def _parse(argv):
     if min(args.waves, args.games_per_wave, args.fast_simulations, args.deep_simulations,
            args.batch_size, args.eval_simulations, args.replay_capacity, args.eval_every) < 1:
         parser.error("training, evaluation and search counts must be positive")
+    if args.keep_last < 0 or not 0 <= args.reference_weight <= 1:
+        parser.error("keep-last must be nonnegative and reference-weight must be in [0, 1]")
     if args.num_workers is not None and args.num_workers < 1:
         parser.error("--num-workers must be positive")
     if args.warmup_games < 0 or not 0 <= args.warmup_steps < args.decay_steps:
@@ -360,6 +417,8 @@ def _training_contract(args, catalog):
                 **{name: getattr(args, name) for name in names}}
     if args.plan_prior_weight:
         contract["plan_prior_weight"] = args.plan_prior_weight
+    if args.reference_weight != 0.5:
+        contract["reference_weight"] = args.reference_weight
     return contract
 
 
@@ -369,6 +428,10 @@ def main(argv: list[str] | None = None) -> None:
     catalog, source = load_catalog(args, parser)
     model, metadata = (load_checkpoint(args.resume or args.checkpoint, device, load_training_state=bool(args.resume))
                        if args.resume or args.checkpoint else (build_model(model_config(args)).to(device), {}))
+    state = metadata.get("training_state")
+    if args.resume and (state is None or state.get("version") != 1):
+        parser.error("--resume requires a resumable Gumbel-AZ checkpoint")
+    _validate_output(parser, args, state["wave"] if args.resume else 0)
     if any(value is not None for value in (args.plan_mode, args.plan_cards, args.plan_beam)):
         try:
             model = with_plans(model, args.plan_mode or model.config.plan_mode,
@@ -385,9 +448,6 @@ def main(argv: list[str] | None = None) -> None:
     balance = Fraction(0)
 
     if args.resume:
-        state = metadata.get("training_state")
-        if state is None or state.get("version") != 1:
-            parser.error("--resume requires a resumable Gumbel-AZ checkpoint")
         if state["contract"] != contract:
             parser.error("catalog, optimizer schedule or selection settings differ from the resume checkpoint")
         completed, previous_wave, progress = state["games"], state["wave"], state["progress"]
@@ -453,7 +513,8 @@ def main(argv: list[str] | None = None) -> None:
                 if wave % args.eval_every == 0 or wave == args.waves:
                     evaluation = _evaluate(pool, model, reference, args, search, args.eval_seed)
                     entry["selection"] = evaluation
-                    score = _selection_score(evaluation)
+                    score = _selection_score(evaluation, args.reference_weight)
+                    entry["selection_score"] = score
                     if best_score is None or score > best_score:
                         best_score, best_weights = score, _cpu_weights(model)
                         improved = True
@@ -467,25 +528,30 @@ def main(argv: list[str] | None = None) -> None:
                     "reference_config": asdict(reference.config), "reference_weights": reference_weights,
                     "best_score": best_score, "best_weights": best_weights,
                 }
-                save_checkpoint(args.output_dir / "last.pt", model, seed=args.seed,
-                                training={"stage": "gumbel_az", "wave": wave}, training_state=state)
+                training = {"stage": "gumbel_az", "wave": wave}
+                if args.keep_last:
+                    snapshot = dict(training)
+                    if "selection" in entry:
+                        snapshot["selection"] = entry["selection"]
+                    save_checkpoint(args.output_dir / f"wave-{wave:04d}.pt", model, seed=args.seed, training=snapshot)
                 if improved:
                     save_checkpoint(args.output_dir / "best.pt", model, seed=args.seed,
-                                    training={"stage": "gumbel_az", "wave": wave, "selection": entry["selection"]})
+                                    training={**training, "selection": entry["selection"]})
+                save_checkpoint(args.output_dir / "last.pt", model, seed=args.seed,
+                                training=training, training_state=state)
+                _prune_waves(args.output_dir, args.keep_last)
                 write_json(args.output_dir / "gumbel_az.json", {"config": metadata, "waves": progress})
                 loss = f"loss={losses['loss']:.4f}" if steps else "replay warmup or credit accrual"
                 print(f"Gumbel-AZ wave {wave}: games={completed} positions={collection['positions']} "
                       f"updates={steps} deep={collection['deep_fraction']:.1%} leaf_batch={collection['mean_leaf_batch']:.1f} "
                       f"{loss}", flush=True)
 
-            if args.resume or args.final_eval:
-                model.load_state_dict(best_weights)
             if args.resume:
                 best = max((entry for entry in progress if "selection" in entry),
-                           key=lambda entry: _selection_score(entry["selection"]))
-                save_checkpoint(args.output_dir / "best.pt", model, seed=args.seed,
-                                training={"stage": "gumbel_az", "wave": best["wave"], "selection": best["selection"]})
+                           key=lambda entry: _selection_score(entry["selection"], args.reference_weight))
+                _restore_best(args.output_dir / "best.pt", model, args.seed, best, best_weights)
             if args.final_eval:
+                model.load_state_dict(best_weights)
                 report = _evaluate(pool, model, reference, args, search, args.final_eval_seed)
                 write_json(args.output_dir / "final_eval.json", report)
     finally:

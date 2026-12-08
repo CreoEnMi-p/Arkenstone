@@ -27,6 +27,7 @@ class Phase(Enum):
 class Rules:
     player_count: int = 2
     target_points: int = 15
+    splendor_zero_v1: bool = False
 
     def __post_init__(self) -> None:
         if self.player_count not in (2, 3, 4) or self.target_points < 1:
@@ -294,7 +295,10 @@ class WorldState:
         return card
 
     def _main_action(self, player: PlayerState, action: int) -> None:
-        self.consecutive_passes = self.consecutive_passes + 1 if action == Action.PASS else 0
+        if action == Action.PASS and not self.rules.splendor_zero_v1:
+            self.consecutive_passes += 1
+        else:
+            self.consecutive_passes = 0
         if action < Action.TAKE_DOUBLE:
             for color in TAKE_SETS[action]:
                 self.bank[color] -= 1
@@ -327,7 +331,7 @@ class WorldState:
             player.reserves[slot] = replace(reserve, hidden=False)
         tokens = minimum_payment(card, player.bonuses, player.tokens)
         self.payment = Payment(action, tokens)
-        if tokens[GOLD] < player.tokens[GOLD] and sum(tokens[:GOLD]):
+        if not self.rules.splendor_zero_v1 and tokens[GOLD] < player.tokens[GOLD] and sum(tokens[:GOLD]):
             self.phase = Phase.CHOOSE_PAYMENT
         else:
             self._complete_purchase(player)
@@ -369,7 +373,8 @@ class WorldState:
         self.active_player = (self.active_player + 1) % len(self.players)
         round_ended = self.active_player == self.first_player
         target_reached = round_ended and any(player.score >= self.rules.target_points for player in self.players)
-        if target_reached or self.consecutive_passes == len(self.players):
+        stalled = not self.rules.splendor_zero_v1 and self.consecutive_passes == len(self.players)
+        if target_reached or stalled:
             keys = [(player.score, -len(player.purchased)) for player in self.players]
             best = max(keys)
             tied = tuple(index for index, key in enumerate(keys) if key == best)
