@@ -26,13 +26,16 @@ class HybridDecision:
 
 class HybridAgent:
     def __init__(self, neural: NeuralAgent, *, seed: int = 0, mode: str = "gated", endgame: bool = True,
-                 search: SearchConfig = SearchConfig(), gate: GateConfig = GateConfig()) -> None:
+                 search: SearchConfig = SearchConfig(), gate: GateConfig = GateConfig(),
+                 wave_samples: int = 1, dominant_stop: bool = False) -> None:
         if mode not in MODES:
             raise ValueError(f"unknown hybrid mode: {mode}")
         self.neural = neural
         self.mode = mode
         self.endgame_enabled = endgame
         self.search = search
+        self.wave_samples = wave_samples
+        self.dominant_stop = dominant_stop
         self.gate = gate
         self.rng = Random(seed)
         self.telemetry: Counter[str] = Counter()
@@ -100,7 +103,8 @@ class HybridAgent:
         return HybridDecision(policy.action, policy.probabilities, policy.value)
 
     def finish_search(self, result: SearchResult, reasons: tuple[str, ...]) -> HybridDecision:
-        self.telemetry["search_depth_sum"] += result.mean_depth * self.search.simulations
-        self.telemetry["search_simulations"] += self.search.simulations
+        simulations = sum(result.visits)
+        self.telemetry["search_depth_sum"] += result.mean_depth * simulations
+        self.telemetry["search_simulations"] += simulations
         self.telemetry["max_search_depth"] = max(self.telemetry["max_search_depth"], result.max_depth)
         return HybridDecision(result.action, result.probabilities, result.value, searched=True, reasons=reasons)

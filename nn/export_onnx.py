@@ -47,6 +47,40 @@ def export_onnx(model: ActorCritic, destination: Path) -> None:
     finally:
         torch.backends.mha.set_fastpath_enabled(fastpath)
 
+    import onnx
+
+    graph = onnx.load(destination)
+    onnx.helper.set_model_props(graph, {"arkenstone.physics": str(config.physics_enabled).lower()})
+    onnx.save(graph, destination)
+
+
+def quantize_onnx(source, destination, batches):
+    """Calibrate static INT8 QDQ for learned MatMuls with fixed weights."""
+    import onnx
+    from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantType, quantize_static
+
+    graph = onnx.load(source)
+    constants = {value.name for value in graph.graph.initializer}
+    nodes = [node.name for node in graph.graph.node
+             if node.op_type == "MatMul" and node.input[1] in constants]
+    if not nodes:
+        raise ValueError("the exported model has no fixed-weight MatMul to quantize")
+
+    class Reader(CalibrationDataReader):
+        def __init__(self):
+            self.batches = [{"tokens": tokens.numpy(), "legal_mask": masks.numpy()} for tokens, masks in batches]
+            self.rewind()
+
+        def get_next(self):
+            return next(self.iterator, None)
+
+        def rewind(self):
+            self.iterator = iter(self.batches)
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    quantize_static(source, destination, Reader(), quant_format=QuantFormat.QDQ, activation_type=QuantType.QInt8,
+                    weight_type=QuantType.QInt8, per_channel=True, nodes_to_quantize=nodes)
+
 
 @torch.inference_mode()
 def verify_onnx(model: ActorCritic, path: Path, batches) -> dict[str, float]:
@@ -83,10 +117,10 @@ def verify_onnx(model: ActorCritic, path: Path, batches) -> dict[str, float]:
     return errors
 
 
-def _positions(agent, catalog, seed):
+def _positions(agent, catalog, seed, counts=(1, 3, 8)):
     rng = Random(seed)
     world = WorldState.new(catalog, seed=rng.getrandbits(64))
-    for count in (1, 3, 8):
+    for count in counts:
         rows = []
         for _ in range(count):
             if world.winners is not None:
@@ -104,13 +138,18 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--verify", action="store_true", help="Check CPU inference on reachable positions")
+    parser.add_argument("--int8", type=Path, help="Write a separate statically calibrated INT8 model")
     parser.add_argument("--seed", type=int, default=26091)
     args = parser.parse_args(argv)
     model, _ = load_checkpoint(args.checkpoint)
-    if args.verify:
+    if args.verify or args.int8 is not None:
         catalog, _ = load_catalog(args, parser)
         torch.set_num_threads(1)
     export_onnx(model, args.output)
+    if args.int8 is not None:
+        if args.int8.resolve() == args.output.resolve():
+            parser.error("--int8 requires a separate destination")
+        quantize_onnx(args.output, args.int8, _positions(NeuralAgent(model), catalog, args.seed, (16,) * 16))
     if args.verify:
         print(verify_onnx(model, args.output, _positions(NeuralAgent(model), catalog, args.seed)))
 

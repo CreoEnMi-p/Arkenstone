@@ -131,6 +131,12 @@ class NativeBackend:
             self.profile["root_encoding_wall"] += perf_counter_ns() - start
         return arrays
 
+    def encode_into(self, positions, tokens, masks, physics, *, color_entities=False):
+        start = perf_counter_ns() if self.profile is not None else None
+        self.module.encode_batch_into(positions, tokens, masks, physics, **self.encoding_options(color_entities))
+        if start is not None:
+            self.profile["root_encoding_wall"] += perf_counter_ns() - start
+
 
 class NativeWorld:
     def __init__(self, backend, world, rules):

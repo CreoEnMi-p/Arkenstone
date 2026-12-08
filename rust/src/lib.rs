@@ -5,10 +5,14 @@ mod engine;
 mod gate;
 mod random;
 mod search;
+mod self_play;
 
 use engine::*;
 use numpy::ndarray::{Array2, Array3};
-use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{
+    IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadwriteArray2,
+    PyReadwriteArray3,
+};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use random::{Random, Xoshiro};
@@ -279,31 +283,7 @@ impl NativeObservation {
     }
 
     fn proven_win_candidate(&self) -> bool {
-        let pos = &self.0.position;
-        let player = &pos.players[self.0.viewer];
-        let reserved = player
-            .reserves
-            .iter()
-            .filter_map(|r| r.card)
-            .map(|card| self.0.catalog.cards[card].points);
-        let market = pos
-            .market
-            .iter()
-            .flatten()
-            .map(|&card| self.0.catalog.cards[card].points);
-        let card_points = market.chain(reserved.clone()).max().unwrap_or_default();
-        let noble_points = pos
-            .nobles
-            .iter()
-            .flatten()
-            .map(|&noble| self.0.catalog.nobles[noble].points)
-            .max()
-            .unwrap_or_default();
-        player.score + card_points + noble_points >= pos.target
-            || (self.0.viewer != pos.first
-                && reserved
-                    .into_iter()
-                    .any(|points| player.score + points >= pos.target))
+        endgame::proven_candidate(&self.0)
     }
 
     fn greedy_action(&self, mask: Mask) -> PyResult<usize> {
@@ -458,42 +438,73 @@ type BatchArrays<'py> = (Bound<'py, PyArray3<f32>>, Bound<'py, PyArray2<bool>>);
 type EncodedBatch = (Array3<f32>, Array2<bool>);
 type EncodingRow<'a> = (&'a Observation, Mask);
 
-fn encode_rows(rows: &[EncodingRow<'_>], physics: bool, color_entities: bool) -> EncodedBatch {
-    let count = rows.len();
-    let token_rows = if color_entities {
+fn token_rows(color_entities: bool) -> usize {
+    if color_entities {
         encoding::COLOR_ROWS
     } else {
         encoding::ROWS
-    };
-    let cells = token_rows * encoding::WIDTH;
-    let mut tokens = vec![0.0; count * cells];
-    let mut masks = vec![false; count * ACTIONS];
-    if count >= 4 {
+    }
+}
+
+fn encode_into(
+    rows: &[EncodingRow<'_>],
+    physics: bool,
+    color_entities: bool,
+    tokens: &mut [f32],
+    masks: &mut [bool],
+) {
+    let cells = token_rows(color_entities) * encoding::WIDTH;
+    if rows.len() >= 4 {
         pool().install(|| {
             tokens
                 .par_chunks_mut(cells)
                 .zip(masks.par_chunks_mut(ACTIONS))
                 .zip(rows.par_iter())
                 .for_each(|((tokens, masks), &(obs, mask))| {
+                    tokens.fill(0.0);
+                    masks.fill(false);
                     encoding::encode(obs, mask, physics, color_entities, tokens, masks);
                 })
         });
     } else {
-        for (row, &(obs, mask)) in rows.iter().enumerate() {
-            encoding::encode(
-                obs,
-                mask,
-                physics,
-                color_entities,
-                &mut tokens[row * cells..][..cells],
-                &mut masks[row * ACTIONS..][..ACTIONS],
-            );
+        for ((tokens, masks), &(obs, mask)) in tokens
+            .chunks_mut(cells)
+            .zip(masks.chunks_mut(ACTIONS))
+            .zip(rows)
+        {
+            tokens.fill(0.0);
+            masks.fill(false);
+            encoding::encode(obs, mask, physics, color_entities, tokens, masks);
         }
     }
+}
+
+fn encode_rows(rows: &[EncodingRow<'_>], physics: bool, color_entities: bool) -> EncodedBatch {
+    let count = rows.len();
+    let entities = token_rows(color_entities);
+    let mut tokens = vec![0.0; count * entities * encoding::WIDTH];
+    let mut masks = vec![false; count * ACTIONS];
+    encode_into(rows, physics, color_entities, &mut tokens, &mut masks);
     (
-        Array3::from_shape_vec((count, token_rows, encoding::WIDTH), tokens).unwrap(),
+        Array3::from_shape_vec((count, entities, encoding::WIDTH), tokens).unwrap(),
         Array2::from_shape_vec((count, ACTIONS), masks).unwrap(),
     )
+}
+
+fn validate_buffers(
+    tokens: &PyReadwriteArray3<'_, f32>,
+    masks: &PyReadwriteArray2<'_, bool>,
+    color_entities: bool,
+) -> PyResult<usize> {
+    let (count, rows, width) = tokens.as_array().dim();
+    if rows != token_rows(color_entities)
+        || width != encoding::WIDTH
+        || masks.as_array().dim() != (count, ACTIONS)
+        || count == 0
+    {
+        return Err(invalid("encoding buffers have the wrong shape"));
+    }
+    Ok(count)
 }
 
 fn arrays<'py>(py: Python<'py>, arrays: EncodedBatch) -> BatchArrays<'py> {
@@ -528,6 +539,41 @@ fn encode_batch<'py>(
     ))
 }
 
+#[pyfunction]
+#[pyo3(signature = (positions, tokens, masks, physics, color_entities=false))]
+fn encode_batch_into(
+    py: Python<'_>,
+    positions: Vec<(Py<NativeObservation>, Mask)>,
+    mut tokens: PyReadwriteArray3<'_, f32>,
+    mut masks: PyReadwriteArray2<'_, bool>,
+    physics: bool,
+    color_entities: bool,
+) -> PyResult<()> {
+    let count = validate_buffers(&tokens, &masks, color_entities)?;
+    let rows: Vec<_> = positions
+        .iter()
+        .map(|(obs, mask)| (&obs.get().0, *mask))
+        .collect();
+    if rows.len() > count
+        || rows.iter().any(|&(obs, mask)| {
+            obs.position.players.len() != 2
+                || obs.viewer != obs.position.active
+                || mask == 0
+                || mask >> ACTIONS != 0
+        })
+    {
+        return Err(invalid("encoding requires active observations with nonempty legal masks and sufficient buffer capacity"));
+    }
+    let tokens = tokens
+        .as_slice_mut()
+        .map_err(|_| invalid("tokens must be contiguous"))?;
+    let masks = masks
+        .as_slice_mut()
+        .map_err(|_| invalid("masks must be contiguous"))?;
+    py.allow_threads(|| encode_into(&rows, physics, color_entities, tokens, masks));
+    Ok(())
+}
+
 #[derive(FromPyObject)]
 enum SearchRandom {
     Mt19937(Vec<u32>),
@@ -553,7 +599,7 @@ struct SearchBatch {
 }
 
 impl SearchBatch {
-    fn prepare(&mut self) -> Result<Option<EncodedBatch>, &'static str> {
+    fn prepare(&mut self) -> Result<usize, &'static str> {
         if !self.leaves.is_empty() {
             return Err("submit leaf evaluations before requesting another batch");
         }
@@ -568,23 +614,21 @@ impl SearchBatch {
                         .collect::<Result<Vec<_>, _>>()
                 })?
             };
-            let rows: Vec<_> = self
-                .leaves
-                .iter()
-                .flatten()
-                .map(|leaf| (&leaf.observation, leaf.mask))
-                .collect();
-            if !rows.is_empty() {
-                let start = self.encoding_ns.is_some().then(Instant::now);
-                let output = encode_rows(&rows, self.physics, self.color_entities);
-                if let (Some(start), Some(total)) = (start, &mut self.encoding_ns) {
-                    *total += start.elapsed().as_nanos() as u64;
-                }
-                return Ok(Some(output));
+            let count = self.leaves.iter().map(Vec::len).sum();
+            if count != 0 {
+                return Ok(count);
             }
             self.apply(&[], &[])?;
         }
-        Ok(None)
+        Ok(0)
+    }
+
+    fn encoding_rows(&self) -> Vec<EncodingRow<'_>> {
+        self.leaves
+            .iter()
+            .flatten()
+            .map(|leaf| (&leaf.observation, leaf.mask))
+            .collect()
     }
 
     fn apply(&mut self, logits: &[f32], values: &[f32]) -> Result<(), &'static str> {
@@ -606,12 +650,14 @@ impl SearchBatch {
 #[pymethods]
 impl SearchBatch {
     #[new]
-    #[pyo3(signature = (requests, physics, profiling=false, color_entities=false))]
+    #[pyo3(signature = (requests, physics, profiling=false, color_entities=false, wave_samples=1, dominant_stop=false))]
     fn new(
         requests: Vec<SearchWire>,
         physics: bool,
         profiling: bool,
         color_entities: bool,
+        wave_samples: usize,
+        dominant_stop: bool,
     ) -> PyResult<Self> {
         let mut roots = Vec::with_capacity(requests.len());
         for (obs, mask, policy, value, random_state, config) in requests {
@@ -624,6 +670,8 @@ impl SearchBatch {
             };
             let config = Config::try_from(config).map_err(invalid)?;
             let mut root = Root::new(obs, mask, &policy, value, random, config).map_err(invalid)?;
+            root.set_schedule(wave_samples, dominant_stop)
+                .map_err(invalid)?;
             if profiling {
                 root.enable_profiling();
             }
@@ -639,8 +687,52 @@ impl SearchBatch {
     }
 
     fn next_batch<'py>(&mut self, py: Python<'py>) -> PyResult<Option<BatchArrays<'py>>> {
-        let rows = py.allow_threads(|| self.prepare()).map_err(invalid)?;
-        Ok(rows.map(|rows| arrays(py, rows)))
+        let result = py
+            .allow_threads(|| {
+                if self.prepare()? == 0 {
+                    return Ok(None);
+                }
+                let start = self.encoding_ns.is_some().then(Instant::now);
+                let output = encode_rows(&self.encoding_rows(), self.physics, self.color_entities);
+                if let (Some(start), Some(total)) = (start, &mut self.encoding_ns) {
+                    *total += start.elapsed().as_nanos() as u64;
+                }
+                Ok(Some(output))
+            })
+            .map_err(invalid)?;
+        Ok(result.map(|result| arrays(py, result)))
+    }
+
+    fn prepare_batch(&mut self, py: Python<'_>) -> PyResult<usize> {
+        py.allow_threads(|| self.prepare()).map_err(invalid)
+    }
+
+    #[pyo3(signature = (tokens, masks, offset=0))]
+    fn encode_pending(
+        &mut self,
+        py: Python<'_>,
+        mut tokens: PyReadwriteArray3<'_, f32>,
+        mut masks: PyReadwriteArray2<'_, bool>,
+        offset: usize,
+    ) -> PyResult<()> {
+        let capacity = validate_buffers(&tokens, &masks, self.color_entities)?;
+        let rows = self.encoding_rows();
+        if offset >= rows.len() {
+            return Err(invalid("pending leaves start outside the batch"));
+        }
+        let rows = &rows[offset..rows.len().min(offset.saturating_add(capacity))];
+        let tokens = tokens
+            .as_slice_mut()
+            .map_err(|_| invalid("tokens must be contiguous"))?;
+        let masks = masks
+            .as_slice_mut()
+            .map_err(|_| invalid("masks must be contiguous"))?;
+        let start = self.encoding_ns.is_some().then(Instant::now);
+        py.allow_threads(|| encode_into(rows, self.physics, self.color_entities, tokens, masks));
+        if let (Some(start), Some(total)) = (start, &mut self.encoding_ns) {
+            *total += start.elapsed().as_nanos() as u64;
+        }
+        Ok(())
     }
 
     fn submit(
@@ -695,7 +787,9 @@ fn _arkenstone_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeObservation>()?;
     module.add_class::<NativeWorld>()?;
     module.add_class::<SearchBatch>()?;
+    module.add_class::<self_play::SelfPlayPool>()?;
     module.add_function(wrap_pyfunction!(encode_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(encode_batch_into, module)?)?;
     module.add_function(wrap_pyfunction!(configure_threads, module)?)?;
     module.add_function(wrap_pyfunction!(rust_threads, module)?)?;
     Ok(())

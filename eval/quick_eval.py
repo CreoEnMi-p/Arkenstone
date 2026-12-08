@@ -33,6 +33,8 @@ def quick_eval(
     contender: AgentFactory = lambda seed: GreedyAgent(), opponent: AgentFactory = RandomAgent,
     names: tuple[str, str] = ("greedy", "random"),
     backend=None, parallel_games: int = 1, double_buffer: bool = False, search_rng: str = "mt19937",
+    compile_model: bool = False, unpadding: bool = False, inference_batch: int = 256,
+    evaluator_cache: dict | None = None,
 ) -> dict:
     if games < 2 or games % 2:
         raise ValueError("paired evaluation needs a positive even number of games")
@@ -45,6 +47,10 @@ def quick_eval(
         raise ValueError("parallel game count must be positive")
     if search_rng not in ("mt19937", "xoshiro") or (search_rng == "xoshiro" and backend is None):
         raise ValueError("xoshiro search requires the Rust backend")
+    if unpadding and (backend is None or not hasattr(backend.module, "encode_batch_into")):
+        raise ValueError("--unpadding requires the current Rust backend")
+    if unpadding and (compile_model or double_buffer or inference_batch < 1):
+        raise ValueError("--unpadding requires a positive inference batch and is incompatible with compilation and double buffering")
     if backend is not None and not hasattr(backend.module.NativeObservation, "solve_endgame"):
         raise RuntimeError(_NATIVE_UPGRADE)
     scores = {first: 0, second: 0}
@@ -56,7 +62,7 @@ def quick_eval(
     latencies = {first: [], second: []}
     telemetry = {first: Counter(), second: Counter()}
     search_batches = Counter()
-    evaluators = {}
+    evaluators = {} if evaluator_cache is None else evaluator_cache
     game_telemetry = []
     game_results = []
     def matches():
@@ -65,6 +71,12 @@ def quick_eval(
             for contender_seat in range(2):
                 world = (WorldState.new(catalog, seed=board_seed) if backend is None else backend.world(board_seed))
                 policies = [contender(policy_seed), opponent(policy_seed)]
+                if unpadding:
+                    networks = [getattr(policy, "neural", policy) for policy in policies]
+                    torch_policies = [agent for agent in networks if hasattr(agent, "predict_batch")]
+                    if not torch_policies or any(not agent.model.config.color_entities or agent.model.config.plan is not None
+                                                 for agent in torch_policies):
+                        raise ValueError("--unpadding requires PyTorch Color-Attention without plan tokens")
                 if contender_seat:
                     policies.reverse()
                 labels = (second, first) if contender_seat else (first, second)
@@ -88,7 +100,8 @@ def quick_eval(
                 actions = [policy.select_action(obs, mask)]
             else:
                 actions = choose_batch(cases, backend, search_batches, evaluators, double_buffer=double_buffer,
-                                       search_rng=search_rng)
+                                       search_rng=search_rng, compile_model=compile_model,
+                                       unpadding=unpadding, inference_batch=inference_batch)
             selected = perf_counter_ns()
             # The runner receives the wave's actions together, including when
             # only some of its policies trigger a search.
@@ -162,6 +175,8 @@ def quick_eval(
         "amortized_policy_ms_per_step": policy_ns / steps / 1e6,
         **policies[primary], "policy_metrics": policies,
         "game_telemetry": game_telemetry, "game_results": game_results,
+        **({"padding_fraction": max(0, search_batches["inference_rows"] - search_batches["leaf_rows"]) /
+                                max(1, search_batches["inference_rows"])} if search_batches["inference_rows"] else {}),
         **({"mean_leaf_batch": search_batches["leaf_rows"] / search_batches["leaf_batches"],
             "max_leaf_batch": search_batches["max_leaf_batch"]} if search_batches["leaf_batches"] else {}),
     }
@@ -194,6 +209,16 @@ def benchmark_features(catalog: Catalog, seed: int, samples: int, backend=None) 
     return {"feature_samples": samples, "feature_ms_per_step": elapsed / samples / 1e6}
 
 
+def _search_config(args, plan_weight=0.0):
+    from search.gumbel import SearchConfig
+
+    return SearchConfig(args.simulations, args.search_depth, candidates=args.candidates,
+                        turn_depth=args.turn_depth, value_weight=args.value_weight,
+                        gumbel_scale=args.gumbel_scale, q_norm=args.q_norm,
+                        c_visit=args.c_visit, c_scale=args.c_scale, plan_prior_weight=plan_weight,
+                        auto_candidates=args.auto_candidates, determinization_pool=args.determinization_pool)
+
+
 def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace, parser: argparse.ArgumentParser,
                     *, plan_weight: float = 0.0) -> tuple[AgentFactory, bool]:
     if plan_weight and name != "hybrid":
@@ -205,6 +230,23 @@ def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace
         return factory, False
     if checkpoint is None:
         parser.error(f"{name} requires a checkpoint")
+
+    if name == "onnx":
+        from nn.onnx_inference import OnnxAgent, OnnxCpuEvaluator
+
+        if args.device != "cpu" or args.amp or args.temperature != 0:
+            parser.error("ONNX evaluation requires CPU and temperature 0")
+        if args.simulations and args.backend == "python":
+            parser.error("ONNX search requires Rust. Use --simulations 0 for a policy-only evaluation")
+        try:
+            evaluator = OnnxCpuEvaluator(checkpoint, threads=args.threads, physics=args.onnx_physics)
+            search = _search_config(args) if args.simulations else None
+        except (ImportError, ValueError) as error:
+            parser.error(str(error))
+        def factory(seed):
+            return OnnxAgent(evaluator, seed=seed, search=search, endgame=args.endgame,
+                             wave_samples=args.wave_samples, dominant_stop=args.dominant_stop)
+        return factory, evaluator.config.color_entities
 
     import torch
 
@@ -218,18 +260,14 @@ def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace
     if name == "hybrid":
         from agents.hybrid import HybridAgent
         from search.gate import GateConfig
-        from search.gumbel import SearchConfig
 
-        search = SearchConfig(args.simulations, args.search_depth, candidates=args.candidates,
-                              turn_depth=args.turn_depth, value_weight=args.value_weight,
-                              gumbel_scale=args.gumbel_scale, q_norm=args.q_norm,
-                              c_visit=args.c_visit, c_scale=args.c_scale, plan_prior_weight=plan_weight,
-                              auto_candidates=args.auto_candidates, determinization_pool=args.determinization_pool)
+        search = _search_config(args, plan_weight)
         gate = GateConfig(args.gate_entropy, args.gate_confidence, args.gate_threat_score,
                           args.gate_threat_probability, args.gate_disagreement)
         def factory(seed):
             neural = NeuralAgent(model, temperature=args.temperature, seed=seed, amp=args.amp)
-            return HybridAgent(neural, seed=seed, mode=args.hybrid_mode, endgame=args.endgame, search=search, gate=gate)
+            return HybridAgent(neural, seed=seed, mode=args.hybrid_mode, endgame=args.endgame, search=search, gate=gate,
+                               wave_samples=args.wave_samples, dominant_stop=args.dominant_stop)
     else:
         def factory(seed):
             return NeuralAgent(model, temperature=args.temperature, seed=seed, amp=args.amp)
@@ -242,9 +280,10 @@ def main() -> None:
     add_backend_arg(parser)
     parser.add_argument("--games", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--warmup-games", type=int, default=0, help="Run separate paired games before timing")
     parser.add_argument("--feature-samples", type=int, default=0)
     parser.add_argument("--output", type=Path)
-    policies = ("random", "greedy", "mlp", "entity_attention", "hybrid")
+    policies = ("random", "greedy", "mlp", "entity_attention", "color_attention", "hybrid", "onnx")
     parser.add_argument("--agent-a", choices=policies, default="greedy")
     parser.add_argument("--agent-b", choices=policies, default="random")
     parser.add_argument("--checkpoint-a", type=Path)
@@ -256,6 +295,13 @@ def main() -> None:
     parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--search-rng", choices=("mt19937", "xoshiro"), default="mt19937",
                         help="Search RNG for Rust evaluation (xoshiro uses lazy determinization)")
+    parser.add_argument("--wave-samples", type=int, default=1)
+    parser.add_argument("--dominant-stop", action="store_true", help="Stop when the selected action is provably fixed")
+    parser.add_argument("--compile", action="store_true", help="Compile fixed-width CUDA leaf inference")
+    parser.add_argument("--unpadding", action="store_true", help="Pack PyTorch Color-Attention entities for roots and search leaves")
+    parser.add_argument("--inference-batch", type=int, default=256)
+    parser.add_argument("--onnx-physics", action=argparse.BooleanOptionalAction, default=None,
+                        help="Override the physics feature setting for an exported ONNX model")
     parser.add_argument("--profile", action="store_true", help="Report native stage timings")
     parser.add_argument("--amp", action="store_true", help="Use CUDA BF16 autocast")
     parser.add_argument("--hybrid-mode", choices=("system1", "endgame", "gated", "always"), default="gated")
@@ -281,6 +327,8 @@ def main() -> None:
         parser.error("--feature-samples must be >= 0")
     if args.games < 2 or args.games % 2:
         parser.error("--games must be a positive even number")
+    if args.warmup_games < 0 or args.warmup_games % 2:
+        parser.error("--warmup-games must be a nonnegative even number")
     if args.threads < 1:
         parser.error("--threads must be positive")
     if args.parallel_games < 1:
@@ -302,6 +350,19 @@ def main() -> None:
     except RuntimeError as error:
         parser.error(str(error))
     backend = None if native is None else NativeBackend(native, catalog, args.rust_threads)
+    if min(args.wave_samples, args.inference_batch) < 1:
+        parser.error("wave samples and inference batch must be positive")
+    if args.dominant_stop and args.gumbel_scale != 0:
+        parser.error("--dominant-stop requires --gumbel-scale 0")
+    experimental = args.compile or args.unpadding or args.wave_samples != 1 or args.dominant_stop
+    if experimental and (native is None or not hasattr(native, "SelfPlayPool")):
+        parser.error("rebuild the Rust extension to use the experimental inference options")
+    if args.compile and (args.device != "cuda" or args.unpadding):
+        parser.error("--compile uses dense CUDA input")
+    if args.double_buffer and (args.compile or args.unpadding):
+        parser.error("--double-buffer uses the original evaluator")
+    if "onnx" in (args.agent_a, args.agent_b) and args.simulations and backend is None:
+        parser.error("ONNX search requires the Rust backend")
     if args.search_rng == "xoshiro" and backend is None:
         parser.error("--search-rng xoshiro requires the Rust backend")
     if backend is not None:
@@ -312,16 +373,28 @@ def main() -> None:
     names = (args.agent_a, args.agent_b)
     if names[0] == names[1]:
         names = (f"{names[0]}_a", f"{names[1]}_b")
-    report = quick_eval(catalog, args.games, args.seed, contender=contender, opponent=opponent, names=names,
-                        backend=backend, parallel_games=args.parallel_games, double_buffer=args.double_buffer,
-                        search_rng=args.search_rng)
+    evaluator_cache = {}
+    options = dict(contender=contender, opponent=opponent, names=names, backend=backend,
+                   parallel_games=args.parallel_games, double_buffer=args.double_buffer, search_rng=args.search_rng,
+                   compile_model=args.compile, unpadding=args.unpadding, inference_batch=args.inference_batch,
+                   evaluator_cache=evaluator_cache)
+    try:
+        if args.warmup_games:
+            quick_eval(catalog, args.warmup_games, args.seed ^ 0x974DA23, **options)
+            if backend is not None and backend.profile is not None:
+                backend.profile.clear()
+        report = quick_eval(catalog, args.games, args.seed, **options)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.warmup_games:
+        report["warmup_games"] = args.warmup_games
     report["catalog"] = source
     report["backend"] = "rust" if backend is not None else "python"
     report["parallel_games"] = args.parallel_games
     report["plan_prior_weights"] = [args.plan_prior_weight_a, args.plan_prior_weight_b]
     if "hybrid" in (args.agent_a, args.agent_b):
         report["search_tuning"] = {key: getattr(args, key) for key in
-                                   ("candidates", "auto_candidates", "c_scale", "determinization_pool")}
+                                   ("candidates", "auto_candidates", "c_scale", "determinization_pool", "wave_samples", "dominant_stop")}
     if backend is not None and backend.profile is not None:
         stages = ("determination_cpu", "step_cpu", "infoset_cpu", "unpack_wall")
         report["native_stage_ms"] = {stage: backend.profile[stage] / 1e6 for stage in stages}

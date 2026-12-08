@@ -25,7 +25,7 @@ from engine.catalog_cli import load_catalog
 from engine.native import NativeBackend, add_backend_arg, load_native
 from nn.checkpoints import load_checkpoint, save_checkpoint, with_plans
 from nn.models import PLAN_MODES, ModelConfig, Prediction, build_model
-from nn.native_inference import NativeEvaluator, measured
+from nn.native_inference import LeafEvaluator, NativeEvaluator, measured
 from nn.plan_encoding import PLAN_FIRST
 from search.cli import add_search_tuning_args
 from search.endgame import private_finish_cards, solve_endgame
@@ -34,6 +34,7 @@ from search.gumbel_native import NativeSearchRequest, native_search_batch
 
 from .common import (add_model_args, add_runtime_args, argument_metadata, auxiliary_losses,
                      configure_runtime, model_config, write_json)
+from .continuous import self_play_pool
 from .data import Batch, Frame, entity_ids, next_opponent_actions
 from .parallel import GameSpec, NativeGames, ParallelGames, Request, batch_inputs
 from .replay import ReplayCredit, ReplayRing
@@ -67,7 +68,7 @@ def _proven_action(request: Request) -> int | None:
 
 
 def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=True, backend=None, evaluator=None,
-            double_buffer=False):
+            double_buffer=False, wave_samples=1):
     decisions = {}
     pending = {}
     for index, request in enumerate(requests):
@@ -85,6 +86,7 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
                       backend.encode(positions, [r.mask for r in group], agent.model.config.physics_enabled,
                                      color_entities=agent.model.config.color_entities))
             prediction = measured(backend.profile, "root_inference_wall", evaluator.predict_root, *inputs)
+            telemetry["root_inference_rows"] += evaluator.batch_width(len(group))
         elif encoded:
             prediction = agent.predict_batch(*batch_inputs(group))
         else:
@@ -101,7 +103,7 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
             searches.append(search)
         results = (gumbel_search_batch(searches, agent, telemetry) if backend is None else
                    native_search_batch(backend, positions, searches, agent, telemetry, evaluator=evaluator,
-                                       double_buffer=double_buffer))
+                                       double_buffer=double_buffer, wave_samples=wave_samples))
         for index, search, result in zip(pending, searches, results, strict=True):
             decisions[index] = Decision(result.action, result.probabilities, result.value, search.policy.value)
             telemetry["simulations"] += search.config.simulations
@@ -110,14 +112,20 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
     return [decisions[index] for index in range(len(requests))]
 
 
+def _game_specs(args, rng):
+    return [GameSpec(index, rng.getrandbits(64), index % 2, "self", rng.getrandbits(64), rng.getrandbits(64))
+            for index in range(args.games_per_wave)]
+
+
 def _collect(pool, model, args, search, rng, *, evaluator=None, signals=Signals()):
     agent = NeuralAgent(model, amp=args.amp)
     if evaluator is None and pool.backend is not None:
         profile = Counter() if args.profile else None
         evaluator = NativeEvaluator(agent, profile=profile)
     profile = evaluator.profile if evaluator is not None else None
-    specs = [GameSpec(index, rng.getrandbits(64), index % 2, "self", rng.getrandbits(64), rng.getrandbits(64))
-             for index in range(args.games_per_wave)]
+    if profile is not None:
+        profile.clear()
+    specs = _game_specs(args, rng)
     frames = {spec.index: [] for spec in specs}
     generators = {(spec.index, seat): Random(spec.learner_seed if seat == spec.learner_seat else spec.opponent_seed)
                   for spec in specs for seat in range(2)}
@@ -129,7 +137,7 @@ def _collect(pool, model, args, search, rng, *, evaluator=None, signals=Signals(
         deep = [local.random() < args.deep_fraction for local in rngs]
         decisions = _decide(requests, agent, [search if flag else quick for flag in deep], rngs, telemetry,
                             endgame=args.endgame, backend=pool.backend, evaluator=evaluator,
-                            double_buffer=args.double_buffer)
+                            double_buffer=args.double_buffer, wave_samples=getattr(args, "wave_samples", 1))
         actions = []
         for request, decision, flag in zip(requests, decisions, deep, strict=True):
             frame = Frame(torch.from_numpy(request.tokens), torch.from_numpy(request.legal), decision.action,
@@ -162,7 +170,8 @@ def _collect(pool, model, args, search, rng, *, evaluator=None, signals=Signals(
     positions = sum(game.micro_steps for game in games)
     return episodes, {
         "games": len(games), "positions": positions, "seconds": elapsed,
-        "games_per_second": len(games) / elapsed, "positions_per_second": positions / elapsed,
+        "games_per_second": len(games) / elapsed, "games_per_minute": len(games) * 60 / elapsed,
+        "positions_per_second": positions / elapsed,
         "simulations_per_second": telemetry["simulations"] / elapsed,
         "simulations": telemetry["simulations"],
         "deep_fraction": sum(mask.sum().item() for _, _, mask in episodes) / positions,
@@ -173,6 +182,9 @@ def _collect(pool, model, args, search, rng, *, evaluator=None, signals=Signals(
                                 max(1, telemetry["leaf_batches"]),
         "max_inference_batch": telemetry["max_inference_batch"] or telemetry["max_leaf_batch"],
         "mean_depth": telemetry["depth_sum"] / max(1, telemetry["simulations"]),
+        "padding_fraction": (max(0, telemetry["inference_rows"] - telemetry["leaf_rows"])
+                             + max(0, telemetry["root_inference_rows"] - telemetry["root_rows"])) /
+                            max(1, telemetry["inference_rows"] + telemetry["root_inference_rows"]),
         **({"profile_ns": {name: value for name, value in profile.items() if name != "unpack_count"},
             "actor_observations_unpacked": profile["unpack_count"]} if profile is not None else {}),
     }
@@ -364,6 +376,12 @@ def _parse(argv):
                         help="Deprecated static search-prior experiment")
     parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=False,
                         help="Overlap alternate native search waves with CUDA inference")
+    parser.add_argument("--pool-slots", type=int, default=0,
+                        help="Continuous Rust self-play slots (0 uses the synchronous collector)")
+    parser.add_argument("--wave-samples", type=int, default=1, help="Simulations per surviving root action per wave")
+    parser.add_argument("--inference-batch", type=int, default=256, help="Capacity of the direct-write inference buffers")
+    parser.add_argument("--compile", action="store_true", help="Compile fixed-width CUDA leaf inference")
+    parser.add_argument("--unpadding", action="store_true", help="Run Color-Attention on present entities only")
     parser.add_argument("--profile", action="store_true", help="Record native CPU and CUDA stage timings")
     initialization = parser.add_mutually_exclusive_group()
     initialization.add_argument("--checkpoint", type=Path, help="Initialize from existing BC, PPO or AZ weights")
@@ -475,6 +493,11 @@ def _training_contract(args, catalog, signals=Signals()):
         contract["reference_weight"] = args.reference_weight
     if signals != Signals():
         contract["signals"] = asdict(signals)
+    for name, default in (("pool_slots", 0), ("wave_samples", 1), ("compile", False), ("unpadding", False),
+                          ("inference_batch", 256)):
+        value = getattr(args, name, default)
+        if value != default:
+            contract[name] = value
     return contract
 
 
@@ -554,6 +577,14 @@ def main(argv: list[str] | None = None) -> None:
                              color_entities=model.config.color_entities or reference.config.color_entities)
     except RuntimeError as error:
         parser.error(str(error))
+    if args.pool_slots < 0 or min(args.wave_samples, args.inference_batch) < 1:
+        parser.error("pool slots must be nonnegative and wave samples and inference batch must be positive")
+    if native is None and (args.pool_slots or args.wave_samples != 1 or args.compile or args.unpadding):
+        parser.error("the pool, wave scheduling and buffered inference require the Rust backend")
+    if (args.pool_slots or args.wave_samples != 1 or args.compile or args.unpadding) and not hasattr(native, "SelfPlayPool"):
+        parser.error("rebuild the Rust extension for continuous or buffered inference")
+    if args.double_buffer and (args.pool_slots or args.compile or args.unpadding):
+        parser.error("--double-buffer applies to the original synchronous evaluator")
     native_cuda = native is not None and device.type == "cuda"
     if args.num_workers is None:
         args.num_workers = 4 if args.smoke else (16 if native_cuda else 8)
@@ -582,19 +613,45 @@ def main(argv: list[str] | None = None) -> None:
                                                        record_owners=bool(signals.ownership_weight)))
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
+    leaf_runtime = None
+    collection_evaluator = None
+    if args.pool_slots or args.compile or args.unpadding:
+        try:
+            agent = NeuralAgent(model, amp=args.amp)
+            leaf_runtime = LeafEvaluator(agent, args.inference_batch, compile_model=args.compile, unpadding=args.unpadding)
+            if not args.pool_slots:
+                collection_evaluator = NativeEvaluator(agent, profile=Counter() if args.profile else None,
+                                                       leaf_runtime=leaf_runtime)
+        except ValueError as error:
+            parser.error(str(error))
     started = perf_counter()
     try:
         with ReplayRing(args.replay_capacity, mmap_path, window_scale=signals.replay_window_scale,
                         seen=replay_seen) as replay, pool:
             for wave in range(previous_wave + 1, args.waves + 1):
-                episodes, collection = _collect(pool, model, args, search, rng, signals=signals)
                 steps = 0
-                for episode in episodes:
-                    replay.append(*episode)
+
+                def credit_game(positions):
+                    nonlocal fresh_games, steps
                     fresh_games += 1
                     if fresh_games >= args.warmup_games:
-                        steps += credit.earn(len(episode[0]))
-                completed += len(episodes)
+                        steps += credit.earn(positions)
+
+                if args.pool_slots:
+                    model.eval()
+                    collection = self_play_pool(
+                        backend, leaf_runtime, _game_specs(args, rng), args, search, replay, signals=signals,
+                        on_game=lambda _index, positions, _blob: credit_game(positions),
+                    )
+                    if not collection["games"]:
+                        raise RuntimeError("the continuous self-play wave completed no games")
+                else:
+                    episodes, collection = _collect(pool, model, args, search, rng, evaluator=collection_evaluator,
+                                                    signals=signals)
+                    for episode in episodes:
+                        replay.append(*episode)
+                        credit_game(len(episode[0]))
+                completed += collection["games"]
                 losses = _update(model, replay, optimizer, scheduler, args, device, steps,
                                  signals=signals, heads=heads, ema=ema)
                 entry = {"wave": wave, "total_games": completed, "replay_size": replay.size,

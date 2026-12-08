@@ -290,15 +290,32 @@ class EntityAttentionActorCritic(nn.Module):
     def training_outputs(self, tokens: torch.Tensor, legal_mask: torch.Tensor):
         return self._forward(tokens, legal_mask, distribution_logits=True)
 
-    def _forward(self, tokens: torch.Tensor, legal_mask: torch.Tensor, *, distribution_logits: bool):
+    def forward_unpadded(self, tokens, legal_mask, indices):
+        """Run attention and FFN on equal-length groups of present entities."""
+        if not self.config.color_entities or self.plans is not None or self.training:
+            raise ValueError("unpadding requires Color-Attention inference without plan tokens")
+        return self._forward(tokens, legal_mask, distribution_logits=False, compact_indices=indices)[0]
+
+    def _encode(self, tokens, kinds, present):
+        embedded = self.input_projection(tokens[..., :self.input_width])
+        encoded = embedded + self.type_embedding(kinds).to(embedded.dtype)
+        for block in self.blocks:
+            encoded = block(encoded, present)
+        return _rms_norm(encoded, self.norm.weight) if self.config.color_entities else self.norm(encoded)
+
+    def _forward(self, tokens: torch.Tensor, legal_mask: torch.Tensor, *, distribution_logits: bool,
+                 compact_indices=None):
         plan_tokens = tokens[:, self.config.entity_rows:]
         tokens = tokens[:, :self.config.entity_rows]
         present = tokens[..., 0].bool()
-        embedded = self.input_projection(tokens[..., :self.input_width])
-        encoded = embedded + self.type_embedding(self.token_kinds).to(embedded.dtype)
-        for block in self.blocks:
-            encoded = block(encoded, present)
-        encoded = _rms_norm(encoded, self.norm.weight) if self.config.color_entities else self.norm(encoded)
+        if compact_indices is None:
+            encoded = self._encode(tokens, self.token_kinds, present)
+        else:
+            indices = compact_indices
+            selected = tokens.gather(1, indices.unsqueeze(-1).expand(-1, -1, tokens.shape[-1]))
+            encoded = self._encode(selected, self.token_kinds[indices], torch.ones_like(indices, dtype=torch.bool))
+            slots = indices.unsqueeze(-1).expand_as(encoded)
+            encoded = encoded.new_zeros(tokens.shape[0], tokens.shape[1], encoded.shape[-1]).scatter(1, slots, encoded)
         mean = (encoded * present.unsqueeze(-1)).sum(dim=1) / present.sum(dim=1, keepdim=True)
         context = self.context(torch.cat((encoded[:, BANK_SLOT], encoded[:, PLAYER_START], mean), dim=-1))
         plan_values = None

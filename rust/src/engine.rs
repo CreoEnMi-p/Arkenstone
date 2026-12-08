@@ -348,7 +348,7 @@ pub fn eligible(noble: &Noble, bonuses: &Colors) -> bool {
 
 impl World {
     pub fn inventory_is_valid(&self) -> bool {
-        let mut counts = vec![0_u8; self.catalog.cards.len()];
+        let mut counts: SmallVec<[u8; 128]> = smallvec![0_u8; self.catalog.cards.len()];
         for &card in self
             .position
             .market

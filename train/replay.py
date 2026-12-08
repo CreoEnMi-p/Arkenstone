@@ -40,22 +40,28 @@ class ReplayRing:
             return
         columns = {name: column.numpy() for name, column in batch.columns()}
         columns.update(policy=policy.numpy(), policy_mask=policy_mask.numpy())
+        self.append_columns(columns)
+
+    def append_columns(self, columns) -> None:
+        total = len(columns["actions"])
+        if not total:
+            return
         if self._rows is None:
             dtype = np.dtype([(name, values.dtype, values.shape[1:]) for name, values in columns.items()])
             self._rows = (np.empty(self.capacity, dtype=dtype) if self.mmap_path is None else
                           np.lib.format.open_memmap(self.mmap_path, mode="w+", dtype=dtype, shape=(self.capacity,)))
         elif tuple(columns) != self._rows.dtype.names:
             raise ValueError("replay target columns must stay consistent within a run")
-        count = min(len(batch), self.capacity)
-        start = (self.cursor + len(batch) - count) % self.capacity
+        count = min(total, self.capacity)
+        start = (self.cursor + total - count) % self.capacity
         first = min(count, self.capacity - start)
         for name, values in columns.items():
             values = values[-count:]
             self._rows[name][start:start + first] = values[:first]
             self._rows[name][:count - first] = values[first:]
-        self.size = min(self.capacity, self.size + len(batch))
-        self.cursor = (self.cursor + len(batch)) % self.capacity
-        self.seen += len(batch)
+        self.size = min(self.capacity, self.size + total)
+        self.cursor = (self.cursor + total) % self.capacity
+        self.seen += total
 
     def sample(self, count: int, device: torch.device) -> tuple[Batch, torch.Tensor, torch.Tensor]:
         if self._rows is None:
