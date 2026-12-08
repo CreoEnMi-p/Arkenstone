@@ -2,6 +2,7 @@ use crate::acquisition::minimum_turns;
 use crate::engine::*;
 use smallvec::SmallVec;
 use std::cell::RefCell;
+use std::sync::{Arc, Weak};
 
 pub const RAW: usize = 32;
 pub const WIDTH: usize = RAW + 10;
@@ -11,12 +12,15 @@ const NOBLES: usize = OPP + RESERVE_LIMIT;
 const PLAYERS: usize = NOBLES + MAX_NOBLES;
 const BANK: usize = PLAYERS + 2;
 pub const ROWS: usize = BANK + 1;
-const TIERS: usize = ROWS;
-const COLOR_START: usize = TIERS + 3;
+const COLOR_START: usize = ROWS;
+const HIGH_POINTS_START: usize = 25;
+const COLOR_SUPPLY_START: usize = 17;
+const COLOR_COST_START: usize = COLOR_SUPPLY_START + 3;
 pub const COLOR_ROWS: usize = COLOR_START + COLORS;
 const CANDIDATES: usize = MARKET + RESERVE_LIMIT;
 
 thread_local! {
+    static DECK_TOTALS: RefCell<DeckTotals> = RefCell::new(DeckTotals::default());
     static PLANS: RefCell<Vec<Plan>> = RefCell::new(Vec::with_capacity(CANDIDATES * CANDIDATES));
 }
 
@@ -443,63 +447,82 @@ pub fn encode(
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Tier {
     count: i64,
     by_color: Colors,
-    by_score: [i64; 6],
+    high_points: i64,
     costs: Colors,
+}
+
+impl Tier {
+    fn count_card(&mut self, card: &Card, direction: i64) {
+        self.count += direction;
+        self.by_color[card.color] += direction;
+        self.high_points += direction * i64::from(card.points >= 3);
+        for (sum, cost) in self.costs.iter_mut().zip(card.cost) {
+            *sum += direction * cost;
+        }
+    }
+}
+
+#[derive(Default)]
+struct DeckTotals {
+    catalog: Weak<Catalog>,
+    tiers: [Tier; 3],
+}
+
+fn unseen_tiers(obs: &Observation) -> [Tier; 3] {
+    let mut tiers = DECK_TOTALS.with_borrow_mut(|cache| {
+        if cache.catalog.as_ptr() != Arc::as_ptr(&obs.catalog) {
+            cache.catalog = Arc::downgrade(&obs.catalog);
+            cache.tiers = [Tier::default(); 3];
+            for card in &obs.catalog.cards {
+                cache.tiers[card.level - 1].count_card(card, 1);
+            }
+        }
+        cache.tiers
+    });
+    let cards = &obs.catalog.cards;
+    let mut seen: SmallVec<[u64; 2]> = smallvec::smallvec![0; cards.len().div_ceil(64)];
+    let mut reveal = |id: usize| {
+        let word = &mut seen[id / 64];
+        let bit = 1 << (id % 64);
+        if *word & bit == 0 {
+            *word |= bit;
+            let card = &cards[id];
+            tiers[card.level - 1].count_card(card, -1);
+        }
+    };
+    for &id in obs.position.market.iter().flatten() {
+        reveal(id);
+    }
+    for player in &obs.position.players {
+        for &id in &player.purchased {
+            reveal(id);
+        }
+        for reserve in &player.reserves {
+            if let Some(id) = reserve.card.filter(|_| !reserve.hidden) {
+                reveal(id);
+            }
+        }
+    }
+    for (tier, size) in tiers.iter_mut().zip(obs.deck_sizes) {
+        if size == 0 {
+            *tier = Tier::default();
+        }
+    }
+    tiers
 }
 
 fn public_tier_and_color_rows(obs: &Observation, seats: [usize; 2], tokens: &mut [f32]) {
     let pos = &obs.position;
     let cards = &obs.catalog.cards;
-    let mut seen: SmallVec<[bool; 128]> = smallvec::smallvec![false; cards.len()];
-    for &id in pos.market.iter().flatten() {
-        seen[id] = true;
+    let tiers = unseen_tiers(obs);
+    let bank = row(tokens, BANK);
+    for (i, tier) in tiers.iter().enumerate() {
+        bank[HIGH_POINTS_START + i] = scale(tier.high_points, tier.count.max(1));
     }
-    for player in &pos.players {
-        for &id in &player.purchased {
-            seen[id] = true;
-        }
-        for reserve in &player.reserves {
-            if let Some(id) = reserve.card.filter(|_| !reserve.hidden) {
-                seen[id] = true;
-            }
-        }
-    }
-    let mut tiers: [Tier; 3] = std::array::from_fn(|_| Tier::default());
-    for card in cards
-        .iter()
-        .zip(seen.iter())
-        .filter_map(|(card, seen)| (!seen).then_some(card))
-    {
-        let tier = &mut tiers[card.level - 1];
-        tier.count += 1;
-        tier.by_color[card.color] += 1;
-        if let Some(count) = tier.by_score.get_mut(card.points as usize) {
-            *count += 1;
-        }
-        for (sum, cost) in tier.costs.iter_mut().zip(card.cost) {
-            *sum += cost;
-        }
-    }
-    for (index, tier) in tiers.iter().enumerate() {
-        let row = row(tokens, TIERS + index);
-        row[1 + index] = 1.0;
-        let count = tier.count.max(1);
-        for (i, &supply) in tier.by_color.iter().enumerate() {
-            row[4 + i] = scale(supply, count);
-        }
-        for (i, &points) in tier.by_score.iter().enumerate() {
-            row[9 + i] = scale(points, 40);
-        }
-        for (i, &cost) in tier.costs.iter().enumerate() {
-            row[15 + i] = scale(cost, 10 * count);
-        }
-        row[20] = scale(tier.count, 40);
-    }
-
     let market_scale = 10 * pos.market.iter().flatten().count().max(1) as i64;
     let noble_scale = 5 * pos.nobles.iter().flatten().count().max(1) as i64;
     for color in 0..COLORS {
@@ -531,7 +554,9 @@ fn public_tier_and_color_rows(obs: &Observation, seats: [usize; 2], tokens: &mut
             );
         }
         for (i, tier) in tiers.iter().enumerate() {
-            row[17 + i] = scale(tier.by_color[color], 40);
+            let count = tier.count.max(1);
+            row[COLOR_SUPPLY_START + i] = scale(tier.by_color[color], count);
+            row[COLOR_COST_START + i] = scale(tier.costs[color], 10 * count);
         }
     }
 }

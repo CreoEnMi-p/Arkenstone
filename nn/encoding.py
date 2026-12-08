@@ -1,5 +1,8 @@
 """Fixed tensor layout with shared semantics within each entity group."""
 
+from threading import local
+
+import numpy as np
 import torch
 
 from engine import Action, ActorObservation, LegalMask, Phase
@@ -17,8 +20,7 @@ NOBLE_START = OPP_RESERVE_START + RESERVE_LIMIT
 PLAYER_START = NOBLE_START + MAX_NOBLES
 BANK_SLOT = PLAYER_START + 2
 TOKEN_COUNT = BANK_SLOT + 1
-TIER_START = TOKEN_COUNT
-COLOR_START = TIER_START + len(LEVELS)
+COLOR_START = TOKEN_COUNT
 COLOR_TOKEN_COUNT = COLOR_START + COLOR_COUNT
 RAW_WIDTH = 32
 PHYSICS_WIDTH = 10
@@ -28,7 +30,11 @@ TOKEN_KINDS = (
 )
 
 
-COLOR_TOKEN_KINDS = TOKEN_KINDS + (7,) * len(LEVELS) + (8,) * COLOR_COUNT
+COLOR_TOKEN_KINDS = TOKEN_KINDS + (7,) * COLOR_COUNT
+HIGH_POINTS_START = 25
+COLOR_SUPPLY_START = 17
+COLOR_COST_START = COLOR_SUPPLY_START + len(LEVELS)
+_deck_tables = local()
 
 
 def _token(raw: tuple = (), physics: tuple = ()) -> list[float]:
@@ -110,45 +116,55 @@ def encode_observation(
         *(_scaled(obs.payment.tokens, 10) if obs.payment is not None else (0.0,) * 6),
     ))
     if color_entities:
-        rows.extend(_public_tier_and_color_rows(obs, seats))
+        deck = _unseen_tiers(obs)
+        totals = deck[:, -1].clip(min=1)
+        rows[BANK_SLOT][HIGH_POINTS_START:HIGH_POINTS_START + len(LEVELS)] = (deck[:, 5] / totals).tolist()
+        rows.extend(_color_rows(obs, seats, deck, totals))
     if plan is not None:
         rows.extend(plan_rows(obs, legal_mask, plan, RAW_WIDTH + PHYSICS_WIDTH, PLAYER_START))
     return torch.tensor(rows, dtype=torch.float32), torch.tensor(tuple(legal_mask), dtype=torch.bool)
 
 
-def _public_tier_and_color_rows(obs: ActorObservation, seats: tuple[int, int]) -> list[list[float]]:
+
+def _catalog_deck_table(obs: ActorObservation):
+    table = getattr(_deck_tables, "last", None)
+    if table is None or table[0] is not obs.catalog:
+        contributions = np.zeros((len(obs.catalog.cards), len(LEVELS), 12), dtype=np.int64)
+        indices = {}
+        for index, card in enumerate(obs.catalog.cards):
+            indices[card.id] = index
+            tier = contributions[index, card.level - 1]
+            tier[card.color] = 1
+            tier[5] = card.points >= 3
+            tier[6:11] = card.cost
+            tier[11] = 1
+        table = _deck_tables.last = (obs.catalog, indices, contributions, contributions.sum(axis=0))
+    return table[1:]
+
+
+def _unseen_tiers(obs: ActorObservation) -> np.ndarray:
+    indices, contributions, total = _catalog_deck_table(obs)
+    seen = {card.id for card in obs.market if card is not None}
+    for player in obs.players:
+        seen.update(card.id for card in player.purchased)
+        # Deck reservations stay in the publicly unseen set, even for their owner.
+        seen.update(reserve.card.id for reserve in player.reserves if not reserve.hidden and reserve.card is not None)
+    known = [indices[card_id] for card_id in seen]
+    unseen = total - contributions[known].sum(axis=0)
+    unseen[np.asarray(obs.deck_sizes) == 0] = 0
+    return unseen
+
+
+def _color_rows(obs: ActorObservation, seats: tuple[int, int], deck: np.ndarray, totals: np.ndarray):
     market = tuple(card for card in obs.market if card is not None)
     nobles = tuple(noble for noble in obs.nobles if noble is not None)
     players = tuple(obs.players[seat] for seat in seats)
-    seen = {card.id for card in market}
-    for player in players:
-        seen.update(card.id for card in player.purchased)
-        # A deck reservation is private even when the acting player knows its identity.
-        seen.update(reserve.card.id for reserve in player.reserves if not reserve.hidden and reserve.card is not None)
-
-    tiers = []
-    supplies = []
-    for level in LEVELS:
-        unseen = [card for card in obs.catalog.cards if card.level == level and card.id not in seen]
-        by_color = [0] * COLOR_COUNT
-        by_score = [0] * 6
-        costs = [0] * COLOR_COUNT
-        for card in unseen:
-            by_color[card.color] += 1
-            if 0 <= card.points < len(by_score):
-                by_score[card.points] += 1
-            for color, cost in enumerate(card.cost):
-                costs[color] += cost
-        count = max(1, len(unseen))
-        tiers.append(_token((*(level == tier for tier in LEVELS), *_scaled(by_color, count),
-                             *_scaled(by_score, 40), *_scaled(costs, 10 * count), len(unseen) / 40)))
-        supplies.append(by_color)
-
     market_scale = 10 * max(1, len(market))
     noble_scale = 5 * max(1, len(nobles))
-    colors = []
-    for color in range(COLOR_COUNT):
-        colors.append(_token((
+    supplies = (deck[:, :5] / totals[:, None]).T.tolist()
+    costs = (deck[:, 6:11] / (10 * totals[:, None])).T.tolist()
+    return [
+        _token((
             *(color == index for index in range(COLOR_COUNT)),
             obs.bank[color] / 7, *(player.tokens[color] / 10 for player in players),
             *(player.bonuses[color] / 10 for player in players),
@@ -158,6 +174,7 @@ def _public_tier_and_color_rows(obs: ActorObservation, seats: tuple[int, int]) -
             sum(noble.requirements[color] for noble in nobles) / noble_scale,
             *(sum(max(0, noble.requirements[color] - player.bonuses[color])
                   for noble in nobles) / noble_scale for player in players),
-            *(supply[color] / 40 for supply in supplies),
-        )))
-    return tiers + colors
+            *supplies[color], *costs[color],
+        ))
+        for color in range(COLOR_COUNT)
+    ]

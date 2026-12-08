@@ -9,7 +9,8 @@ from .state import ActorObservation, Payment, Phase, PlayerObservation, ReserveO
 
 BACKENDS = ("auto", "rust", "python")
 NATIVE_API_VERSION = 3
-_COLOR_UPGRADE = "Color entities require arkenstone-native >= 0.3.1. Update with python -m pip install --upgrade ./rust"
+COLOR_ENCODING_VERSION = 1
+_COLOR_UPGRADE = "Color entities require arkenstone-native >= 0.3.2. Update with python -m pip install --upgrade ./rust"
 _PHASES = tuple(Phase)
 _PHASE_INDEX = {phase: index for index, phase in enumerate(_PHASES)}
 
@@ -32,7 +33,7 @@ def load_native(backend, *, color_entities=False):
             raise RuntimeError("Rust backend is missing. Install it with python -m pip install ./rust") from exc
         return None
     if getattr(module, "API_VERSION", None) == NATIVE_API_VERSION:
-        if not color_entities or getattr(module, "COLOR_ENTITIES", False):
+        if not color_entities or getattr(module, "COLOR_ENCODING_VERSION", None) == COLOR_ENCODING_VERSION:
             return module
         if backend == "rust":
             raise RuntimeError(_COLOR_UPGRADE)
@@ -113,7 +114,7 @@ class NativeBackend:
 
     @property
     def supports_color_entities(self):
-        return getattr(self.module, "COLOR_ENTITIES", False)
+        return getattr(self.module, "COLOR_ENCODING_VERSION", None) == COLOR_ENCODING_VERSION
 
     def encoding_options(self, color_entities):
         if not color_entities:

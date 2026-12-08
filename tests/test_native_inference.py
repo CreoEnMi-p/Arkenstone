@@ -42,5 +42,5 @@ def test_api_three_legacy_wheel_still_serves_legacy_models(monkeypatch):
     monkeypatch.setattr(native_engine, "import_module", lambda name: module)
     assert native_engine.load_native("rust") is module
     assert native_engine.load_native("auto", color_entities=True) is None
-    with pytest.raises(RuntimeError, match="0.3.1"):
+    with pytest.raises(RuntimeError, match="0.3.2"):
         native_engine.load_native("rust", color_entities=True)

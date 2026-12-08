@@ -1,24 +1,22 @@
 # Issue #26 公开算牌与 Color-Attention
 
-等级行统计卡表减去市场牌、双方购入牌和公开留牌后的集合。每级编码五色折扣比例、0–5 分牌张数（除以 40）、五色平均费用（除以 10）和未见总张数（除以 40）。隐藏留牌仍属于公开未见集合，牌堆大小单独保留在银行行。颜色行编码各色银行库存、双方筹码和折扣、市场平均费用、双方缺口、贵族需求及各等级的未见供给。市场和贵族特征在对应集合为空时为零。
+观测由原 26 个实体加 5 个颜色实体组成，共 31 个 token。公开未见集合等于卡表减去市场牌、双方购入牌和公开留牌。Python 与 Rust 均按卡表预计算统计，再减去当前公开牌。银行行补充各等级高分牌（至少 3 分）占比，颜色行补充该色在每级未见牌中的折扣占比和平均费用（除以 10）。隐藏留牌仍属于公开未见候选，实际牌堆为空时对应等级统计归零。颜色行同时编码各色银行库存、双方筹码和折扣、市场平均费用及双方缺口、贵族需求。
 
 五个颜色行与原实体共同参与注意力。颜色头分别投影同色拿双、弃珠和黄金替代，颜色集合动作汇聚成员表征、无序两两交互及全局偏置。弃金仍由全局上下文输出。新主干采用 Pre-LN RMSNorm、SwiGLU 和逐头 QK 归一化。旧 checkpoint 由原 `architecture` 区分，加载时使用原权重形状和观测布局。
 
-| 新主干 | 宽度 | 层数 | 参数量 | ONNX Runtime 动态 INT8 文件 |
-| --- | ---: | ---: | ---: | ---: |
-| compact（从头训练默认） | 128 | 4 | 852,251 | 1,019,501 字节 |
-| expanded | 192 | 5 | 2,423,771 | 2,637,129 字节 |
-
-INT8 文件大小包含权重、算子图和量化元数据。紧凑档文件小于 1 MiB。这里测量的是模型文件大小。
+| 新主干 | 宽度 | 层数 | 参数量 |
+| --- | ---: | ---: | ---: |
+| compact（从头训练默认） | 128 | 4 | 852,123 |
+| expanded | 192 | 5 | 2,423,579 |
 
 ## ONNX
 
 ```powershell
 python -m pip install -e '.[train,onnx]'
-python -m nn.export_onnx results/run/best.pt results/run/model.onnx
+python -m nn.export_onnx results/run/best.pt results/run/model.onnx --verify --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts
 ```
 
-输入为 FP32 实体张量与布尔合法掩码，输出为合法掩码后的策略 logits、局面价值、双方期限 logits 和分差。导出使用标准 ONNX opset 17 和动态批量大小。两档模型通过 ONNX checker，并在 ONNX Runtime CPU 上用 1 行和 3 行批次对照 PyTorch，合法输出的绝对误差小于 `1e-5`。
+输入为 FP32 实体张量与布尔合法掩码，输出为合法掩码后的策略 logits 与标量价值。标准 ONNX opset 17 使用动态批量大小。导出时暂时关闭 MHA fastpath 并在结束后恢复。`--verify` 在 ONNX Runtime CPU 上用 1、3、8 个可达局面组成的批次对照 PyTorch，检查误差小于 `1e-4`，并逐项比较合法掩码和 argmax。
 
 ## 自博弈对照
 
@@ -33,7 +31,7 @@ $train = @('--seed', '26719', '--backend', 'rust', '--device', 'cuda', '--amp',
            '--waves', '50', '--keep-last', '50', '--replay-capacity', '100000',
            '--eval-every', '50', '--eval-games', '8', '--no-final-eval')
 python -m train.gumbel_az @train --arch entity_attention --output-dir results/issue26/legacy
-python -m train.gumbel_az @train --preset compact --output-dir results/issue26/compact
+python -m train.gumbel_az @train --preset compact --output-dir results/issue26/compact-31
 
 $eval = @('--backend', 'rust', '--device', 'cuda', '--amp',
           '--cards', 'local-data/cards.json', '--nobles', 'local-data/nobles.json', '--standard-counts',
@@ -41,7 +39,7 @@ $eval = @('--backend', 'rust', '--device', 'cuda', '--amp',
           '--hybrid-mode', 'always', '--simulations', '16', '--no-endgame', '--games', '256')
 foreach ($condition in @('games', 'time')) {
     $seed = if ($condition -eq 'games') { 262025 } else { 262026 }
-    $paths = foreach ($model in @('compact', 'legacy')) {
+    $paths = foreach ($model in @('compact-31', 'legacy')) {
         $waves = (Get-Content "results/issue26/$model/gumbel_az.json" -Raw | ConvertFrom-Json).waves
         $wave = if ($condition -eq 'games') { $waves[-1] } else {
             $waves | Where-Object run_seconds -LE 600 | Select-Object -Last 1

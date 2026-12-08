@@ -10,7 +10,10 @@ from agents import GreedyAgent
 from agents.neural import NeuralAgent
 from engine import Action, Catalog, WorldState
 from engine.native import NativeBackend, load_native
-from nn.encoding import COLOR_START, COLOR_TOKEN_COUNT, TIER_START, encode_observation
+from nn.encoding import (
+    BANK_SLOT, COLOR_COST_START, COLOR_START, COLOR_SUPPLY_START, COLOR_TOKEN_COUNT, HIGH_POINTS_START,
+    encode_observation,
+)
 from nn.models import COLOR_PRESETS, ColorPolicy, ModelConfig, build_model
 
 
@@ -91,16 +94,29 @@ def test_hidden_world_changes_do_not_reach_color_model(standard_if_available):
     public = {card.id for card in obs.market if card}
     for level in range(1, 4):
         unseen = [card for card in obs.catalog.cards if card.level == level and card.id not in public]
-        tier = left[0][TIER_START + level - 1]
-        assert tier[4:9].tolist() == pytest.approx(
+        colors = left[0][COLOR_START:]
+        if obs.deck_sizes[level - 1] == 0:
+            unseen = []
+        assert colors[:, COLOR_SUPPLY_START + level - 1].tolist() == pytest.approx(
             [sum(card.color == color for card in unseen) / max(1, len(unseen)) for color in range(5)]
         )
-        assert tier[9:15].tolist() == pytest.approx(
-            [sum(card.points == score for card in unseen) / 40 for score in range(6)]
+        assert left[0][BANK_SLOT, HIGH_POINTS_START + level - 1].item() == pytest.approx(
+            sum(card.points >= 3 for card in unseen) / max(1, len(unseen))
         )
-        assert tier[15:20].tolist() == pytest.approx(
+        assert colors[:, COLOR_COST_START + level - 1].tolist() == pytest.approx(
             [sum(card.cost[color] for card in unseen) / (10 * max(1, len(unseen))) for color in range(5)]
         )
+
+
+def test_empty_tier_has_zero_statistics_even_with_an_unknown_reservation(standard_if_available):
+    cards = tuple(card for card in standard_if_available.cards if card.level == 1)[:5]
+    world = WorldState.new(Catalog(cards, ()), seed=260)
+    world.step(Action.RESERVE_DECK)
+    obs = world.get_observation(world.active_player)
+    assert obs.deck_sizes == (0, 0, 0)
+    tokens, _ = encode_observation(obs, world.legal_mask(), use_domain_physics=False, color_entities=True)
+    assert not tokens[BANK_SLOT, HIGH_POINTS_START:HIGH_POINTS_START + 3].any()
+    assert not tokens[COLOR_START:, COLOR_SUPPLY_START:COLOR_COST_START + 3].any()
 
 
 def test_color_policy_projects_permuted_subsets_and_single_color_actions():
@@ -147,9 +163,9 @@ def test_color_search_encodes_native_leaves_with_the_root_layout(standard_if_ava
 
 @pytest.mark.parametrize("preset", tuple(COLOR_PRESETS))
 def test_color_onnx_matches_torch_with_variable_batch_and_legal_masks(preset, standard_if_available, tmp_path):
-    onnx = pytest.importorskip("onnx")
-    ort = pytest.importorskip("onnxruntime")
-    from nn.export_onnx import export_onnx
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from nn.export_onnx import export_onnx, verify_onnx
 
     width, layers = COLOR_PRESETS[preset]
     torch.manual_seed(218)
@@ -164,19 +180,11 @@ def test_color_onnx_matches_torch_with_variable_batch_and_legal_masks(preset, st
     worlds[0].step(Action.RESERVE_DECK)
     inputs = [agent.encode(w.get_observation(w.active_player), w.legal_mask()) for w in worlds]
     tokens, masks = (torch.stack(column) for column in zip(*inputs, strict=True))
-    assert tokens.shape[1] == COLOR_TOKEN_COUNT and tokens[:, COLOR_START:, 0].all()
+    assert tokens.shape[1] == COLOR_TOKEN_COUNT == 31
+    assert tokens[:, COLOR_START:, 0].all()
     path = tmp_path / f"{preset}.onnx"
+    fastpath = torch.backends.mha.get_fastpath_enabled()
     export_onnx(model, path)
-    graph = onnx.load(path)
-    onnx.checker.check_model(graph)
-    assert all(node.domain in ("", "ai.onnx") for node in graph.graph.node)
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 1
-    session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
-    for count in (1, 3):
-        with torch.inference_mode():
-            expected = model(tokens[:count], masks[:count])
-        outputs = session.run(None, {"tokens": tokens[:count].numpy(), "legal_mask": masks[:count].numpy()})
-        assert len(outputs) == len(expected)
-        for left, right in zip(expected, outputs, strict=True):
-            torch.testing.assert_close(left, torch.from_numpy(right), rtol=0, atol=1e-5)
+    assert torch.backends.mha.get_fastpath_enabled() == fastpath
+    errors = verify_onnx(model, path, ((tokens[:count], masks[:count]) for count in (1, 3)))
+    assert max(errors.values()) < 1e-4

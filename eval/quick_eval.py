@@ -229,7 +229,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--feature-samples", type=int, default=0)
     parser.add_argument("--output", type=Path)
-    policies = ("random", "greedy", "mlp", "entity_attention", "color_attention", "hybrid")
+    policies = ("random", "greedy", "mlp", "entity_attention", "hybrid")
     parser.add_argument("--agent-a", choices=policies, default="greedy")
     parser.add_argument("--agent-b", choices=policies, default="random")
     parser.add_argument("--checkpoint-a", type=Path)
