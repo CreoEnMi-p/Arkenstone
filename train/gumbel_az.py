@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from fractions import Fraction
 from hashlib import sha256
+import json
 from math import cos, isfinite, pi
 from pathlib import Path
 from random import Random
@@ -275,16 +276,43 @@ def _selection_score(evaluation, reference_weight=0.5):
                  for metric in ("mean_outcome", "mean_score_diff"))
 
 
-def _prune_waves(directory, keep_last):
-    numbered = []
+def _numbered_waves(directory):
     for path in directory.glob("wave-*.pt"):
         match = re.fullmatch(r"wave-([0-9]{4,})\.pt", path.name)
         if match and path.is_file():
             wave = int(match[1])
             if path.name == f"wave-{wave:04d}.pt":
-                numbered.append((wave, path))
-    for _, path in sorted(numbered, reverse=True)[keep_last:]:
+                yield wave, path
+
+
+def _prune_waves(directory, keep_last):
+    for _, path in sorted(_numbered_waves(directory), reverse=True)[keep_last:]:
         path.unlink()
+
+
+def _validate_output(parser, args, previous_wave):
+    directory = args.output_dir
+    last = directory / "last.pt"
+    log = directory / "gumbel_az.json"
+    numbered = list(_numbered_waves(directory))
+    if not numbered and not any(path.exists() for path in
+                                (last, log, directory / "best.pt", directory / "final_eval.json")):
+        return
+    if args.resume is None or args.resume.resolve() != last.resolve():
+        parser.error(f"{directory} already contains Gumbel-AZ outputs. "
+                     "Choose a new --output-dir or resume its last.pt.")
+    if any(wave > previous_wave for wave, _ in numbered):
+        parser.error(f"{directory} contains numbered snapshots newer than resume wave {previous_wave}. "
+                     "Choose a new --output-dir.")
+    if log.is_file():
+        try:
+            history = json.loads(log.read_text(encoding="utf-8"))["waves"]
+            newer_log = bool(history) and history[-1]["wave"] > previous_wave
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"Cannot verify the training log in {directory}: {error}. Choose a new --output-dir.")
+        if newer_log:
+            parser.error(f"{directory} records training beyond resume wave {previous_wave}. "
+                         "Choose a new --output-dir.")
 
 
 def _restore_best(path, model, seed, entry, weights):
@@ -400,6 +428,10 @@ def main(argv: list[str] | None = None) -> None:
     catalog, source = load_catalog(args, parser)
     model, metadata = (load_checkpoint(args.resume or args.checkpoint, device, load_training_state=bool(args.resume))
                        if args.resume or args.checkpoint else (build_model(model_config(args)).to(device), {}))
+    state = metadata.get("training_state")
+    if args.resume and (state is None or state.get("version") != 1):
+        parser.error("--resume requires a resumable Gumbel-AZ checkpoint")
+    _validate_output(parser, args, state["wave"] if args.resume else 0)
     if any(value is not None for value in (args.plan_mode, args.plan_cards, args.plan_beam)):
         try:
             model = with_plans(model, args.plan_mode or model.config.plan_mode,
@@ -416,9 +448,6 @@ def main(argv: list[str] | None = None) -> None:
     balance = Fraction(0)
 
     if args.resume:
-        state = metadata.get("training_state")
-        if state is None or state.get("version") != 1:
-            parser.error("--resume requires a resumable Gumbel-AZ checkpoint")
         if state["contract"] != contract:
             parser.error("catalog, optimizer schedule or selection settings differ from the resume checkpoint")
         completed, previous_wave, progress = state["games"], state["wave"], state["progress"]
