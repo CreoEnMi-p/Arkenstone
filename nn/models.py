@@ -8,6 +8,9 @@ from torch import nn
 from torch.nn import functional as F
 
 from engine import ACTION_COUNT, Action
+from features.plans import MAX_PLAN_CARDS, PLANS_PER_PLAYER, PlanConfig
+
+from .plan_encoding import PLAN_CARDS, PLAN_FEATURES, PLAN_FEATURE_WIDTH, PLAN_FIRST
 
 from .encoding import (
     BANK_SLOT, NOBLE_START, OPP_RESERVE_START, PHYSICS_WIDTH, PLAYER_START, RAW_WIDTH,
@@ -16,6 +19,7 @@ from .encoding import (
 
 HORIZONS = (1, 2, 3, 5, 8)
 ARCHITECTURES = ("mlp", "entity_attention")
+PLAN_MODES = ("off", "features", "attention")
 
 
 @dataclass(frozen=True)
@@ -26,12 +30,26 @@ class ModelConfig:
     d_model: int = 128
     n_layers: int = 3
     n_heads: int = 4
+    plan_mode: str = "off"
+    plan_cards: int = 4
+    plan_beam: int = 6
 
     def __post_init__(self) -> None:
         if self.architecture not in ARCHITECTURES:
             raise ValueError(f"unknown architecture: {self.architecture}")
         if min(self.hidden, self.d_model, self.n_layers, self.n_heads) < 1 or self.d_model % self.n_heads:
             raise ValueError("model dimensions must be positive and d_model divisible by n_heads")
+        if self.plan_mode not in PLAN_MODES or (self.plan_mode != "off" and self.architecture != "entity_attention"):
+            raise ValueError("plan features require entity_attention and a valid plan mode")
+        PlanConfig(self.plan_cards, self.plan_beam)
+
+    @property
+    def plan_config(self) -> PlanConfig:
+        return PlanConfig(self.plan_cards, self.plan_beam)
+
+    @property
+    def plan(self) -> PlanConfig | None:
+        return None if self.plan_mode == "off" else self.plan_config
 
     @property
     def physics_enabled(self) -> bool:
@@ -101,6 +119,51 @@ class AttentionBlock(nn.Module):
         return tokens + self.ff(self.ff_norm(tokens))
 
 
+def _zero_projection(inputs: int, outputs: int) -> nn.Linear:
+    projection = nn.Linear(inputs, outputs)
+    nn.init.zeros_(projection.weight)
+    nn.init.zeros_(projection.bias)
+    return projection
+
+
+class PlanEncoder(nn.Module):
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        width = config.d_model
+        self.features = nn.Linear(PLAN_FEATURE_WIDTH, width)
+        self.context = _zero_projection(2 * width, width)
+        self.value = nn.Linear(width, 1)
+        self.policy = _zero_projection(width, 1)
+        self.attention = AttentionBlock(width, config.n_heads) if config.plan_mode == "attention" else None
+        if self.attention is not None:
+            self.order = nn.Linear(MAX_PLAN_CARDS * width, width)
+            self.entity_delta = _zero_projection(width, width)
+
+    def forward(self, data, entities, entity_mask):
+        batch, count, width = entities.shape
+        present = data[..., 0] > 0
+        plans = self.features(data[..., PLAN_FEATURES])
+        if self.attention is not None:
+            rows = torch.arange(batch, device=entities.device)[:, None]
+            owners = entities[rows, (data[..., 0].long() - 1).clamp_min(0)]
+            references = data[..., PLAN_CARDS].long()
+            cards = entities[rows.unsqueeze(-1), (references - 1).clamp_min(0)]
+            ordered_cards = (cards * (references != 0).unsqueeze(-1)).flatten(start_dim=2)
+            plans = plans + owners + self.order(ordered_cards)
+            combined = torch.cat((entities, plans), dim=1)
+            context = self.attention(combined, torch.cat((entity_mask, present), dim=1))
+            plans = context[:, count:]
+            entities = entities + self.entity_delta(context[:, :count]) * present.any(dim=1)[:, None, None]
+        by_seat = (plans * present.unsqueeze(-1)).reshape(batch, 2, PLANS_PER_PLAYER, width)
+        depths = present.reshape(batch, 2, PLANS_PER_PLAYER).sum(dim=-1, keepdim=True).clamp_min(1)
+        summary = (by_seat.sum(dim=2) / depths).flatten(start_dim=1)
+        delta = self.context(summary) * present.any(dim=1, keepdim=True)
+        first = data[..., PLAN_FIRST].long()
+        advance = F.one_hot((first - 1).clamp_min(0), ACTION_COUNT) * (first != 0).unsqueeze(-1)
+        bias = (self.policy(plans) * advance).sum(dim=1) / advance.sum(dim=1).clamp_min(1)
+        return entities, delta, bias, self.value(plans).squeeze(-1).float().tanh()
+
+
 class EntityAttentionActorCritic(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
@@ -119,8 +182,14 @@ class EntityAttentionActorCritic(nn.Module):
         self.global_counts = (Action.BUY_MARKET, Action.CHOOSE_NOBLE - Action.RESERVE_DECK, ACTION_COUNT - Action.USE_GOLD)
         self.global_policy = nn.Linear(width, sum(self.global_counts))
         self.outcomes = OutcomeHeads(width)
+        self.plans = PlanEncoder(config) if config.plan is not None else None
 
     def forward(self, tokens: torch.Tensor, legal_mask: torch.Tensor) -> Prediction:
+        return self.forward_with_plans(tokens, legal_mask)[0]
+
+    def forward_with_plans(self, tokens: torch.Tensor, legal_mask: torch.Tensor):
+        plan_tokens = tokens[:, TOKEN_COUNT:]
+        tokens = tokens[:, :TOKEN_COUNT]
         present = tokens[..., 0].bool()
         embedded = self.input_projection(tokens[..., :self.input_width])
         encoded = embedded + self.type_embedding(self.token_kinds).to(embedded.dtype)
@@ -129,12 +198,18 @@ class EntityAttentionActorCritic(nn.Module):
         encoded = self.norm(encoded)
         mean = (encoded * present.unsqueeze(-1)).sum(dim=1) / present.sum(dim=1, keepdim=True)
         context = self.context(torch.cat((encoded[:, BANK_SLOT], encoded[:, PLAYER_START], mean), dim=-1))
+        plan_values = None
+        if self.plans is not None:
+            encoded, delta, action_bias, plan_values = self.plans(plan_tokens, encoded, present)
+            context = context + delta
         global_start, global_middle, global_end = self.global_policy(context).split(self.global_counts, dim=-1)
         market = self.market_policy(encoded[:, :SELF_RESERVE_START])
         reserved = self.reserved_policy(encoded[:, SELF_RESERVE_START:OPP_RESERVE_START]).squeeze(-1)
         nobles = self.noble_policy(encoded[:, NOBLE_START:PLAYER_START]).squeeze(-1)
         logits = torch.cat((global_start, market[..., 0], reserved, market[..., 1], global_middle, nobles, global_end), dim=-1)
-        return self.outcomes(context, logits, legal_mask)
+        if plan_values is not None:
+            logits = logits + action_bias
+        return self.outcomes(context, logits, legal_mask), plan_values
 
 
 ActorCritic = MLPActorCritic | EntityAttentionActorCritic

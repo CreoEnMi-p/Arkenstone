@@ -109,6 +109,19 @@ Replay Ring 默认在内存中保留最近 50 万个位置。`--replay-mmap DIR`
 
 固定的 `--eval-seed` 用于配对评测和选择 `best.pt`。对手为 Greedy 和由 `--eval-opponent` 指定的冻结快照，省略时冻结初始化权重。终评使用独立的 `--final-eval-seed` 并写入 `final_eval.json`。逐波报告 `gumbel_az.json` 记录回放大小、训练损失、自博弈吞吐、根和叶批次大小及实际深搜比例。`--smoke` 使用较小预算跑完 8 局和两波更新。
 
+## 多卡规划与计划引导搜索
+
+```powershell
+python -m train.gumbel_az --backend python --checkpoint results/az/best.pt --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts --plan-mode attention --plan-cards 4 --plan-beam 6 --plan-prior-weight 0.75 --output-dir results/plan-az
+python -m eval.quick_eval --backend python --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts --agent-a hybrid --checkpoint-a results/plan-az/best.pt --agent-b hybrid --checkpoint-b results/az/best.pt --hybrid-mode always --plan-prior-weight-a 0.75 --simulations 16 --games 8 --output results/plan-arena.json
+python -m train.plan_ablation --checkpoint results/az/best.pt --cards local-data/cards.json --nobles local-data/nobles.json --output-dir results/plan-ablation
+```
+
+- `--plan-mode` 支持 `off`、`features` 和 `attention`。从原 Entity-Attention 权重初始化时，新增残差分支从零起步，起始动作与价值输出一致。Plan-Attention 按购买顺序读取卡牌实体，并与玩家和其他场面实体联合做注意力。自博弈用与实际首步匹配的行训练计划价值，用 Gumbel 改进后的策略训练动作头。
+- 规划分别估计双方在静态已见牌面上的购牌序列，保留时间–得分 Pareto 前沿，并向网络提供至多六条代表路线。收集步骤按当前库存推进，购牌退还支付、累加折扣并结算贵族。规划用公开的牌堆计数推演盲留和所获黄金，并可购入行动者已知的暗留牌。每条路线有首步见证和资源需求。支付期间，对手规划排除已被绑定购买的市场牌。依赖公共牌的路线还计算移除关键牌后的有界重规划结果。重规划时间按同一得分目标比较，找不到同等收益时标为未知。
+- `--plan-prior-weight` 默认是 `0`。启用后，规划在根和内部节点调整先验，合法动作仍可参与候选竞争。翻牌、对手行动和终局回传由信息集搜索处理。带计划的自博弈使用 Python 搜索。配对评测使用 Rust 推进棋局时，带计划的策略组使用 Python 编码和搜索。
+- 恢复自博弈时，模型规划配置由 checkpoint 恢复。计划先验权重沿用原运行的 CLI 值。规划行随经验一起写入 Replay Ring。固定预算的四组对照通过 `train.plan_ablation` 运行，输出独立评测种子、换座逐局成绩和搜索深度。参见 [Issue #14 实验记录](docs/issue14-plan-ablation.md)。
+
 ## 参考资料
 
 规则行为依据 Space Cowboys 的英文规则。外部卡表字段及裁判通信方向与 Splendor-Ref 对照，仓库的 Python 状态机、特征和基线为独立实现。 [官方英文规则](https://images-cdn.asmodee.us/filer_public/bb/99/bb99c065-fb11-4cad-a918-e02099fd1a36/spl01_rules.pdf) · [Splendor-Ref 参考版本](https://github.com/inhabae/Splendor-Ref/tree/118f894e80b62a65f42b4b20d7a16d8a96a37fec)
