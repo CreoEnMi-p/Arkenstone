@@ -46,6 +46,48 @@ const OWNERSHIP_FIELD: u8 = 1;
 const SEARCH_VALUE_FIELD: u8 = 2;
 const IGNORE_OWNERSHIP: i8 = -100;
 
+fn root_priors(mask: Mask, logits: &[f32]) -> Result<[f64; ACTIONS], &'static str> {
+    let top = actions(mask)
+        .map(|action| logits[action])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut policy = [0.0; ACTIONS];
+    let mut sum = 0.0;
+    for action in actions(mask) {
+        policy[action] = (f64::from(logits[action]) - f64::from(top)).exp();
+        sum += policy[action];
+    }
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err("self-play root logits have no finite mass");
+    }
+    policy.iter_mut().for_each(|prior| *prior /= sum);
+    Ok(policy)
+}
+
+#[pyfunction]
+pub(crate) fn self_play_root_priors(
+    logits: PyReadonlyArray2<'_, f32>,
+    masks: Vec<Mask>,
+) -> PyResult<Vec<Vec<f64>>> {
+    if logits.as_array().dim() != (masks.len(), ACTIONS) {
+        return Err(invalid("root logits shape does not match masks"));
+    }
+    let logits = logits
+        .as_slice()
+        .map_err(|_| invalid("root logits must be contiguous"))?;
+    masks
+        .into_iter()
+        .zip(logits.as_chunks::<ACTIONS>().0)
+        .map(|(mask, row)| {
+            if mask >> ACTIONS != 0 {
+                return Err(invalid("invalid root action mask"));
+            }
+            root_priors(mask, row)
+                .map(|policy| policy.to_vec())
+                .map_err(invalid)
+        })
+        .collect()
+}
+
 impl Settings {
     fn cells(self) -> usize {
         token_rows(self.color) * encoding::WIDTH
@@ -201,7 +243,7 @@ impl Game {
         let pos = &self.world.position;
         let replay = pos.winners.as_ref().map(|winners| {
             // Header: magic, completed turns, first hits (65535 if censored),
-            // signed score difference, then the winner bit mask.
+            // signed score difference, winner bit mask and optional replay fields.
             let cells = settings.cells();
             let fields = (u8::from(settings.record_ownership) * OWNERSHIP_FIELD)
                 | (u8::from(settings.record_search_values) * SEARCH_VALUE_FIELD);
@@ -210,17 +252,14 @@ impl Game {
                 + 8
                 + usize::from(settings.record_ownership) * encoding::PLAYERS
                 + usize::from(settings.record_search_values) * 4;
-            let mut wire =
-                Vec::with_capacity(21 + usize::from(fields != 0) + self.frames.len() * row_bytes);
-            wire.extend_from_slice(if fields == 0 { b"ASP1" } else { b"ASP2" });
+            let mut wire = Vec::with_capacity(22 + self.frames.len() * row_bytes);
+            wire.extend_from_slice(b"ASP2");
             for value in self.completed.into_iter().chain(self.hit) {
                 wire.extend_from_slice(&value.to_le_bytes());
             }
             wire.extend_from_slice(&(pos.players[0].score - pos.players[1].score).to_le_bytes());
             wire.push(winners.iter().map(|&seat| 1 << seat).sum());
-            if fields != 0 {
-                wire.push(fields);
-            }
+            wire.push(fields);
             for (row, (frame, tokens)) in self
                 .frames
                 .iter()
@@ -339,19 +378,7 @@ impl Game {
         let (obs, mask) = self.root.take().unwrap();
         self.issued = 0;
         self.record(&obs, mask, tokens, settings);
-        let mut policy = [0.0; ACTIONS];
-        let top = actions(mask)
-            .map(|a| logits[a])
-            .fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0.0;
-        for a in actions(mask) {
-            policy[a] = (logits[a] as f64 - top as f64).exp();
-            sum += policy[a];
-        }
-        if !sum.is_finite() || sum <= 0.0 {
-            return Err("pool root logits have no finite mass");
-        }
-        policy.iter_mut().for_each(|p| *p /= sum);
+        let policy = root_priors(mask, logits)?;
         let rng = self.rng[obs.viewer].take().unwrap();
         let config = if self.deep {
             settings.deep

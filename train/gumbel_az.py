@@ -92,12 +92,17 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
         else:
             prediction = agent.predict_observations([(r.observation, r.mask) for r in group])
         prediction = Prediction(*(value.float().cpu() for value in prediction))
+        normalize = getattr(backend.module, "self_play_root_priors", None) if backend is not None else None
+        priors = (normalize(prediction.logits.contiguous().numpy(), [request.mask.bits for request in group])
+                  if normalize is not None else None)
         telemetry.update(root_batches=1, root_rows=len(group))
         searches = []
         for row, (index, request) in enumerate(pending.items()):
             prediction_row = Prediction(*(value[row:row + 1] for value in prediction))
             profile = backend.profile if backend is not None else None
             policy = measured(profile, "root_describe_wall", agent.describe, prediction_row, request.target_points)
+            if priors is not None:
+                policy = replace(policy, probabilities=tuple(priors[row]))
             search = (SearchRequest(request.observation, request.mask, policy, rngs[index], configs[index])
                       if backend is None else NativeSearchRequest(request.mask, policy, rngs[index], configs[index]))
             searches.append(search)

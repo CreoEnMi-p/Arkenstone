@@ -788,6 +788,7 @@ fn _arkenstone_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeWorld>()?;
     module.add_class::<SearchBatch>()?;
     module.add_class::<self_play::SelfPlayPool>()?;
+    module.add_function(wrap_pyfunction!(self_play::self_play_root_priors, module)?)?;
     module.add_function(wrap_pyfunction!(encode_batch, module)?)?;
     module.add_function(wrap_pyfunction!(encode_batch_into, module)?)?;
     module.add_function(wrap_pyfunction!(configure_threads, module)?)?;
