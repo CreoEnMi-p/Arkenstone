@@ -4,7 +4,7 @@ import torch
 
 from engine import Action, ActorObservation, LegalMask, Phase
 from engine.actions import MARKET_SLOTS, MAX_NOBLES, RESERVE_LIMIT
-from engine.catalog import COLORS
+from engine.catalog import COLOR_COUNT, COLORS, LEVELS
 from features.entities import extract_features
 from features.plans import PlanConfig
 
@@ -17,12 +17,18 @@ NOBLE_START = OPP_RESERVE_START + RESERVE_LIMIT
 PLAYER_START = NOBLE_START + MAX_NOBLES
 BANK_SLOT = PLAYER_START + 2
 TOKEN_COUNT = BANK_SLOT + 1
+TIER_START = TOKEN_COUNT
+COLOR_START = TIER_START + len(LEVELS)
+COLOR_TOKEN_COUNT = COLOR_START + COLOR_COUNT
 RAW_WIDTH = 32
 PHYSICS_WIDTH = 10
 TOKEN_KINDS = (
     (0,) * MARKET_SLOTS + (1,) * RESERVE_LIMIT + (2,) * RESERVE_LIMIT
     + (3,) * MAX_NOBLES + (4, 5, 6)
 )
+
+
+COLOR_TOKEN_KINDS = TOKEN_KINDS + (7,) * len(LEVELS) + (8,) * COLOR_COUNT
 
 
 def _token(raw: tuple = (), physics: tuple = ()) -> list[float]:
@@ -42,6 +48,7 @@ def _estimated(value: int | None) -> float:
 
 def encode_observation(
     obs: ActorObservation, legal_mask: LegalMask, *, use_domain_physics: bool, plan: PlanConfig | None = None,
+    color_entities: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     if len(obs.players) != 2 or obs.viewer != obs.active_player or not legal_mask.bits:
         raise ValueError("encoding requires the active observation of a nonterminal two-player game")
@@ -102,6 +109,55 @@ def encode_observation(
         obs.turn / 100, obs.viewer == obs.first_player, target / 15, obs.consecutive_passes / 2,
         *(_scaled(obs.payment.tokens, 10) if obs.payment is not None else (0.0,) * 6),
     ))
+    if color_entities:
+        rows.extend(_public_tier_and_color_rows(obs, seats))
     if plan is not None:
         rows.extend(plan_rows(obs, legal_mask, plan, RAW_WIDTH + PHYSICS_WIDTH, PLAYER_START))
     return torch.tensor(rows, dtype=torch.float32), torch.tensor(tuple(legal_mask), dtype=torch.bool)
+
+
+def _public_tier_and_color_rows(obs: ActorObservation, seats: tuple[int, int]) -> list[list[float]]:
+    market = tuple(card for card in obs.market if card is not None)
+    nobles = tuple(noble for noble in obs.nobles if noble is not None)
+    players = tuple(obs.players[seat] for seat in seats)
+    seen = {card.id for card in market}
+    for player in players:
+        seen.update(card.id for card in player.purchased)
+        # A deck reservation is private even when the acting player knows its identity.
+        seen.update(reserve.card.id for reserve in player.reserves if not reserve.hidden and reserve.card is not None)
+
+    tiers = []
+    supplies = []
+    for level in LEVELS:
+        unseen = [card for card in obs.catalog.cards if card.level == level and card.id not in seen]
+        by_color = [0] * COLOR_COUNT
+        by_score = [0] * 6
+        costs = [0] * COLOR_COUNT
+        for card in unseen:
+            by_color[card.color] += 1
+            if 0 <= card.points < len(by_score):
+                by_score[card.points] += 1
+            for color, cost in enumerate(card.cost):
+                costs[color] += cost
+        count = max(1, len(unseen))
+        tiers.append(_token((*(level == tier for tier in LEVELS), *_scaled(by_color, count),
+                             *_scaled(by_score, 40), *_scaled(costs, 10 * count), len(unseen) / 40)))
+        supplies.append(by_color)
+
+    market_scale = 10 * max(1, len(market))
+    noble_scale = 5 * max(1, len(nobles))
+    colors = []
+    for color in range(COLOR_COUNT):
+        colors.append(_token((
+            *(color == index for index in range(COLOR_COUNT)),
+            obs.bank[color] / 7, *(player.tokens[color] / 10 for player in players),
+            *(player.bonuses[color] / 10 for player in players),
+            sum(card.cost[color] for card in market) / market_scale,
+            *(sum(max(0, card.cost[color] - player.bonuses[color] - player.tokens[color])
+                  for card in market) / market_scale for player in players),
+            sum(noble.requirements[color] for noble in nobles) / noble_scale,
+            *(sum(max(0, noble.requirements[color] - player.bonuses[color])
+                  for noble in nobles) / noble_scale for player in players),
+            *(supply[color] / 40 for supply in supplies),
+        )))
+    return tiers + colors

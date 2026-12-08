@@ -18,7 +18,8 @@ from .common import add_model_args, add_runtime_args, argument_metadata, auxilia
 from .data import Batch, EpisodeTrace, Example, Frame
 
 
-def collect_game(catalog: Catalog, seed: int, rng: Random, epsilon: float, physics: bool) -> list[Example]:
+def collect_game(catalog: Catalog, seed: int, rng: Random, epsilon: float, physics: bool, *,
+                 color_entities: bool = False) -> list[Example]:
     world = WorldState.new(catalog, seed=seed)
     trace = EpisodeTrace(world)
     greedy = GreedyAgent()
@@ -27,7 +28,7 @@ def collect_game(catalog: Catalog, seed: int, rng: Random, epsilon: float, physi
         seat = world.active_player
         obs, mask = world.get_observation(seat), world.legal_mask()
         label = greedy.select_action(obs, mask)
-        tokens, mask_tensor = encode_observation(obs, mask, use_domain_physics=physics)
+        tokens, mask_tensor = encode_observation(obs, mask, use_domain_physics=physics, color_entities=color_entities)
         frames.append(Frame(tokens, mask_tensor, label, seat, trace.timing()))
         exploratory = rng.choice(tuple(mask.actions())) if rng.random() < epsilon else label
         trace.step(exploratory)
@@ -88,7 +89,8 @@ def main(argv: list[str] | None = None) -> None:
     validation_games = max(1, args.games // 5)
     for game in range(args.games):
         store = validation if game < validation_games else training
-        store.extend(collect_game(catalog, rng.getrandbits(64), rng, args.epsilon, config.physics_enabled))
+        store.extend(collect_game(catalog, rng.getrandbits(64), rng, args.epsilon, config.physics_enabled,
+                                  color_entities=config.color_entities))
     train_batch, val_batch = Batch.stack(training), Batch.stack(validation)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
     metadata = argument_metadata(args, source, device)

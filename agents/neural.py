@@ -39,7 +39,7 @@ class NeuralAgent:
 
     def encode(self, obs: ActorObservation, legal_mask: LegalMask) -> tuple[torch.Tensor, torch.Tensor]:
         return encode_observation(obs, legal_mask, use_domain_physics=self.model.config.physics_enabled,
-                                  plan=self.model.config.plan)
+                                  plan=self.model.config.plan, color_entities=self.model.config.color_entities)
 
     @torch.inference_mode()
     def predict(self, tokens: torch.Tensor, mask: torch.Tensor) -> Prediction:

@@ -11,7 +11,9 @@ const NOBLES: usize = OPP + RESERVE_LIMIT;
 const PLAYERS: usize = NOBLES + MAX_NOBLES;
 const BANK: usize = PLAYERS + 2;
 pub const ROWS: usize = BANK + 1;
-pub const CELLS: usize = ROWS * WIDTH;
+const TIERS: usize = ROWS;
+const COLOR_START: usize = TIERS + 3;
+pub const COLOR_ROWS: usize = COLOR_START + COLORS;
 const CANDIDATES: usize = MARKET + RESERVE_LIMIT;
 
 thread_local! {
@@ -319,7 +321,14 @@ fn card_row(row: &mut [f32], card: Option<&Card>, reserve: &Reserve, pending: bo
     }
 }
 
-pub fn encode(obs: &Observation, mask: Mask, domain: bool, tokens: &mut [f32], legal: &mut [bool]) {
+pub fn encode(
+    obs: &Observation,
+    mask: Mask,
+    domain: bool,
+    color_entities: bool,
+    tokens: &mut [f32],
+    legal: &mut [bool],
+) {
     let pos = &obs.position;
     let viewer = obs.viewer;
     let seats = [viewer, 1 - viewer];
@@ -427,6 +436,102 @@ pub fn encode(obs: &Observation, mask: Mask, domain: bool, tokens: &mut [f32], l
     if let Some(payment) = pos.payment {
         for (i, count) in payment.tokens.into_iter().enumerate() {
             row[19 + i] = scale(count, 10);
+        }
+    }
+    if color_entities {
+        public_tier_and_color_rows(obs, seats, tokens);
+    }
+}
+
+#[derive(Default)]
+struct Tier {
+    count: i64,
+    by_color: Colors,
+    by_score: [i64; 6],
+    costs: Colors,
+}
+
+fn public_tier_and_color_rows(obs: &Observation, seats: [usize; 2], tokens: &mut [f32]) {
+    let pos = &obs.position;
+    let cards = &obs.catalog.cards;
+    let mut seen: SmallVec<[bool; 128]> = smallvec::smallvec![false; cards.len()];
+    for &id in pos.market.iter().flatten() {
+        seen[id] = true;
+    }
+    for player in &pos.players {
+        for &id in &player.purchased {
+            seen[id] = true;
+        }
+        for reserve in &player.reserves {
+            if let Some(id) = reserve.card.filter(|_| !reserve.hidden) {
+                seen[id] = true;
+            }
+        }
+    }
+    let mut tiers: [Tier; 3] = std::array::from_fn(|_| Tier::default());
+    for card in cards
+        .iter()
+        .zip(seen.iter())
+        .filter_map(|(card, seen)| (!seen).then_some(card))
+    {
+        let tier = &mut tiers[card.level - 1];
+        tier.count += 1;
+        tier.by_color[card.color] += 1;
+        if let Some(count) = tier.by_score.get_mut(card.points as usize) {
+            *count += 1;
+        }
+        for (sum, cost) in tier.costs.iter_mut().zip(card.cost) {
+            *sum += cost;
+        }
+    }
+    for (index, tier) in tiers.iter().enumerate() {
+        let row = row(tokens, TIERS + index);
+        row[1 + index] = 1.0;
+        let count = tier.count.max(1);
+        for (i, &supply) in tier.by_color.iter().enumerate() {
+            row[4 + i] = scale(supply, count);
+        }
+        for (i, &points) in tier.by_score.iter().enumerate() {
+            row[9 + i] = scale(points, 40);
+        }
+        for (i, &cost) in tier.costs.iter().enumerate() {
+            row[15 + i] = scale(cost, 10 * count);
+        }
+        row[20] = scale(tier.count, 40);
+    }
+
+    let market_scale = 10 * pos.market.iter().flatten().count().max(1) as i64;
+    let noble_scale = 5 * pos.nobles.iter().flatten().count().max(1) as i64;
+    for color in 0..COLORS {
+        let row = row(tokens, COLOR_START + color);
+        row[1 + color] = 1.0;
+        row[6] = scale(pos.bank[color], 7);
+        let market = || pos.market.iter().flatten().map(|&id| cards[id].cost[color]);
+        let nobles = || {
+            pos.nobles
+                .iter()
+                .flatten()
+                .map(|&id| obs.catalog.nobles[id].requirements[color])
+        };
+        row[11] = scale(market().sum(), market_scale);
+        row[14] = scale(nobles().sum(), noble_scale);
+        for (relative, seat) in seats.into_iter().enumerate() {
+            let player = &pos.players[seat];
+            let held = player.tokens[color];
+            let bonus = player.bonuses[color];
+            row[7 + relative] = scale(held, 10);
+            row[9 + relative] = scale(bonus, 10);
+            row[12 + relative] = scale(
+                market().map(|cost| (cost - bonus - held).max(0)).sum(),
+                market_scale,
+            );
+            row[15 + relative] = scale(
+                nobles().map(|cost| (cost - bonus).max(0)).sum(),
+                noble_scale,
+            );
+        }
+        for (i, tier) in tiers.iter().enumerate() {
+            row[17 + i] = scale(tier.by_color[color], 40);
         }
     }
 }

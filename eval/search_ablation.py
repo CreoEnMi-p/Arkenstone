@@ -116,8 +116,8 @@ def main(argv: list[str] | None = None) -> None:
     catalog, source = load_catalog(args, parser)
     device = configure_runtime(args, parser)
     try:
-        native = load_native(args.backend)
         model, _ = load_checkpoint(args.checkpoint, device)
+        native = load_native(args.backend, color_entities=model.config.color_entities)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
     if native is not None and model.config.plan is not None:

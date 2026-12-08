@@ -35,3 +35,12 @@ def test_auto_falls_back_when_an_older_native_wheel_is_installed(monkeypatch):
     assert native_engine.load_native("auto") is None
     with pytest.raises(RuntimeError, match="out of date"):
         native_engine.load_native("rust")
+
+
+def test_api_three_legacy_wheel_still_serves_legacy_models(monkeypatch):
+    module = SimpleNamespace(API_VERSION=3)
+    monkeypatch.setattr(native_engine, "import_module", lambda name: module)
+    assert native_engine.load_native("rust") is module
+    assert native_engine.load_native("auto", color_entities=True) is None
+    with pytest.raises(RuntimeError, match="0.3.1"):
+        native_engine.load_native("rust", color_entities=True)

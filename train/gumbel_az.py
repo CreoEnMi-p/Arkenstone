@@ -22,7 +22,6 @@ from engine import ACTION_COUNT
 from engine.catalog_cli import load_catalog
 from engine.native import NativeBackend, add_backend_arg, load_native
 from nn.checkpoints import load_checkpoint, save_checkpoint, with_plans
-from nn.encoding import TOKEN_COUNT
 from nn.models import PLAN_MODES, ModelConfig, Prediction, build_model
 from nn.native_inference import NativeEvaluator, measured
 from nn.plan_encoding import PLAN_FIRST
@@ -72,7 +71,8 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
         if backend is not None:
             positions = [request.native_position for request in group]
             inputs = (batch_inputs(group) if encoded else
-                      backend.encode(positions, [r.mask for r in group], agent.model.config.physics_enabled))
+                      backend.encode(positions, [r.mask for r in group], agent.model.config.physics_enabled,
+                                     color_entities=agent.model.config.color_entities))
             prediction = measured(backend.profile, "root_inference_wall", evaluator.predict_root, *inputs)
         elif encoded:
             prediction = agent.predict_batch(*batch_inputs(group))
@@ -189,7 +189,7 @@ def _update(model, replay, optimizer, scheduler, args, device, steps):
         if plan_values is not None:
             # Outcome of the played continuation, conditioned on agreeing with
             # the route's first action. Unplayed routes have no outcome label.
-            first = batch.tokens[:, TOKEN_COUNT:, PLAN_FIRST].long()
+            first = batch.tokens[:, model.config.entity_rows:, PLAN_FIRST].long()
             played = first == batch.actions[:, None] + 1
             errors = (plan_values - batch.outcomes[:, None]).square()
             plan_loss = (errors * played).sum() / played.sum().clamp_min(1)
@@ -225,8 +225,9 @@ def _evaluate(pool, model, reference, args, search, seed):
             actions = {}
             for role, scorer in (("learner", agent), ("reference", snapshot)):
                 group = [request for request in requests if request.policy == role]
-                encoded = (scorer.model.config.physics_enabled, scorer.model.config.plan) == (
-                    model.config.physics_enabled, model.config.plan)
+                config_a, config_b = scorer.model.config, model.config
+                encoded = (config_a.physics_enabled, config_a.plan, config_a.color_entities) == (
+                    config_b.physics_enabled, config_b.plan, config_b.color_entities)
                 search_config = config if role == 'learner' else replace(config, plan_prior_weight=0)
                 decisions = _decide(group, scorer, [search_config] * len(group),
                                     [generators[(r.spec.index, role)] for r in group], telemetry, encoded=encoded,
@@ -399,6 +400,8 @@ def _parse(argv):
         parser.error("--plan-beam must be positive")
     if args.resume and any(value is not None for value in (args.plan_mode, args.plan_beam, args.plan_cards)):
         parser.error("plan encoding is restored from --resume; omit the plan model options")
+    if args.preset is not None and (args.resume or args.checkpoint):
+        parser.error("--preset applies when starting from scratch")
     if args.resume and args.eval_opponent:
         parser.error("the resume checkpoint already contains the frozen evaluation opponent")
     try:
@@ -472,7 +475,8 @@ def main(argv: list[str] | None = None) -> None:
     if plan_search and args.backend == "rust":
         parser.error("multicard planning in Gumbel-AZ uses --backend python")
     try:
-        native = load_native("python" if plan_search else args.backend)
+        native = load_native("python" if plan_search else args.backend,
+                             color_entities=model.config.color_entities or reference.config.color_entities)
     except RuntimeError as error:
         parser.error(str(error))
     native_cuda = native is not None and device.type == "cuda"
@@ -494,9 +498,12 @@ def main(argv: list[str] | None = None) -> None:
     credit = ReplayCredit(args.replay_ratio, args.batch_size, balance)
     fresh_games = 0
     workers = min(args.num_workers, max(args.games_per_wave, args.eval_games))
-    pool = (NativeGames(backend, workers, physics=model.config.physics_enabled)
+    pool = (NativeGames(backend, workers, physics=model.config.physics_enabled,
+                        color_entities=model.config.color_entities)
             if native is not None else ParallelGames(catalog, workers, physics=model.config.physics_enabled,
-                                                       include_observations=True, plan=model.config.plan))
+                                                       include_observations=True, plan=model.config.plan,
+                                                       color_entities=model.config.color_entities))
+    started = perf_counter()
     try:
         with ReplayRing(args.replay_capacity, mmap_path) as replay, pool:
             for wave in range(previous_wave + 1, args.waves + 1):
@@ -521,6 +528,7 @@ def main(argv: list[str] | None = None) -> None:
                     if best_score is None or score > best_score:
                         best_score, best_weights = score, _cpu_weights(model)
                         improved = True
+                entry["run_seconds"] = perf_counter() - started
                 progress.append(entry)
                 state = {
                     "version": 1, "contract": contract, "games": completed, "wave": wave, "progress": progress,

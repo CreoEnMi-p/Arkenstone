@@ -8,7 +8,7 @@ import torch
 from torch.nn import functional as F
 
 from engine.catalog_cli import add_catalog_args
-from nn.models import ARCHITECTURES, ModelConfig, Prediction
+from nn.models import ARCHITECTURES, COLOR_PRESETS, ModelConfig, Prediction
 
 from .data import Batch
 
@@ -24,7 +24,9 @@ def add_runtime_args(parser: argparse.ArgumentParser) -> None:
 
 
 def add_model_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--arch", choices=ARCHITECTURES)
+    architecture = parser.add_mutually_exclusive_group()
+    architecture.add_argument("--arch", choices=ARCHITECTURES)
+    architecture.add_argument("--preset", choices=COLOR_PRESETS, help="Color-Attention capacity (default: compact)")
     parser.add_argument("--domain-physics", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--hidden", type=int)
     parser.add_argument("--d-model", type=int)
@@ -33,11 +35,15 @@ def add_model_args(parser: argparse.ArgumentParser) -> None:
 
 
 def model_config(args: argparse.Namespace) -> ModelConfig:
+    architecture = args.arch or "color_attention"
+    width, layers = COLOR_PRESETS[args.preset or "compact"] if architecture == "color_attention" else (128, 3)
+    if args.smoke and args.preset is None:
+        width, layers = 32, 1
     return ModelConfig(
-        architecture=args.arch or "entity_attention", use_domain_physics=args.domain_physics is not False,
+        architecture=architecture, use_domain_physics=args.domain_physics is not False,
         hidden=args.hidden if args.hidden is not None else (64 if args.smoke else 512),
-        d_model=args.d_model if args.d_model is not None else (32 if args.smoke else 128),
-        n_layers=args.n_layers if args.n_layers is not None else (1 if args.smoke else 3),
+        d_model=args.d_model if args.d_model is not None else width,
+        n_layers=args.n_layers if args.n_layers is not None else layers,
         n_heads=args.n_heads if args.n_heads is not None else 4,
     )
 

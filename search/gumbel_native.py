@@ -71,10 +71,11 @@ def native_search_batch(backend, positions, requests, agent, telemetry=None, *, 
     profile = backend.profile
     scorer = evaluator if evaluator is not None else NativeEvaluator(agent, profile=profile)
     scorer.refresh_weights()
+    encoding = backend.encoding_options(agent.model.config.color_entities)
     lanes = 2 if double_buffer and scorer.independent_batches and len(jobs) > 1 else 1
     searches = [
         measured(profile, "ffi_init_wall", backend.module.SearchBatch,
-                 jobs[lane::lanes], agent.model.config.physics_enabled, profile is not None)
+                 jobs[lane::lanes], agent.model.config.physics_enabled, profile is not None, **encoding)
         for lane in range(lanes)
     ]
     _run_waves(searches, scorer, telemetry, profile, double_buffer)
