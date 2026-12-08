@@ -24,6 +24,7 @@ from features.entities import extract_features
 from search.cli import add_search_tuning_args
 
 MAX_STEPS_PER_GAME = 2048
+_NATIVE_UPGRADE = "Rebuild the Rust backend with python -m pip install --force-reinstall --no-deps ./rust"
 AgentFactory = Callable[[int], Agent]
 
 
@@ -31,7 +32,7 @@ def quick_eval(
     catalog: Catalog, games: int = 200, seed: int = 42, *,
     contender: AgentFactory = lambda seed: GreedyAgent(), opponent: AgentFactory = RandomAgent,
     names: tuple[str, str] = ("greedy", "random"),
-    backend=None, parallel_games: int = 1, double_buffer: bool = False,
+    backend=None, parallel_games: int = 1, double_buffer: bool = False, search_rng: str = "mt19937",
 ) -> dict:
     if games < 2 or games % 2:
         raise ValueError("paired evaluation needs a positive even number of games")
@@ -42,6 +43,10 @@ def quick_eval(
         raise ValueError("paired policies need distinct report names")
     if parallel_games < 1:
         raise ValueError("parallel game count must be positive")
+    if search_rng not in ("mt19937", "xoshiro") or (search_rng == "xoshiro" and backend is None):
+        raise ValueError("xoshiro search requires the Rust backend")
+    if backend is not None and not hasattr(backend.module.NativeObservation, "solve_endgame"):
+        raise RuntimeError(_NATIVE_UPGRADE)
     scores = {first: 0, second: 0}
     turns = 0
     steps = 0
@@ -75,14 +80,15 @@ def quick_eval(
             for _, _, world, policies, _ in live:
                 actor, mask = world.active_player, world.legal_mask()
                 position = None if backend is None else world.position()
-                obs = world.get_observation(actor) if backend is None else backend.unpack(position)
+                obs = world.get_observation(actor) if backend is None else None
                 cases.append((policies[actor], obs, mask, position))
             ready = perf_counter_ns()
             if backend is None and parallel_games == 1:
                 policy, obs, mask, _ = cases[0]
                 actions = [policy.select_action(obs, mask)]
             else:
-                actions = choose_batch(cases, backend, search_batches, evaluators, double_buffer=double_buffer)
+                actions = choose_batch(cases, backend, search_batches, evaluators, double_buffer=double_buffer,
+                                       search_rng=search_rng)
             selected = perf_counter_ns()
             # The runner receives the wave's actions together, including when
             # only some of its policies trigger a search.
@@ -171,16 +177,20 @@ def benchmark_features(catalog: Catalog, seed: int, samples: int, backend=None) 
     for sample in range(samples):
         if world.winners is not None:
             world = new_world(seed + sample)
-        obs = world.get_observation(world.active_player)
-        start = perf_counter_ns()
         if backend is None:
+            obs = world.get_observation(world.active_player)
+            start = perf_counter_ns()
             extract_features(obs)
+            elapsed += perf_counter_ns() - start
+            action = baseline.select_action(obs, world.legal_mask())
         else:
+            start = perf_counter_ns()
             position = world.position()
-            for seat in range(len(obs.players)):
+            for seat in range(world.rules.player_count):
                 position.physics(seat)
-        elapsed += perf_counter_ns() - start
-        world.step(baseline.select_action(obs, world.legal_mask()))
+            elapsed += perf_counter_ns() - start
+            action = position.greedy_action(world.legal_mask().bits)
+        world.step(action)
     return {"feature_samples": samples, "feature_ms_per_step": elapsed / samples / 1e6}
 
 
@@ -239,6 +249,9 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--parallel-games", type=int, default=1)
     parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--search-rng", choices=("mt19937", "xoshiro"), default="mt19937",
+                        help="Search RNG for Rust evaluation (xoshiro uses lazy determinization)")
+    parser.add_argument("--profile", action="store_true", help="Report native stage timings")
     parser.add_argument("--amp", action="store_true", help="Use CUDA BF16 autocast")
     parser.add_argument("--hybrid-mode", choices=("system1", "endgame", "gated", "always"), default="gated")
     parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
@@ -280,13 +293,21 @@ def main() -> None:
     except RuntimeError as error:
         parser.error(str(error))
     backend = None if native is None else NativeBackend(native, catalog, args.rust_threads)
+    if args.search_rng == "xoshiro" and backend is None:
+        parser.error("--search-rng xoshiro requires the Rust backend")
+    if backend is not None:
+        if not hasattr(native.NativeObservation, "solve_endgame"):
+            parser.error(_NATIVE_UPGRADE)
+        if args.profile:
+            backend.profile = Counter()
     contender = _policy_factory(args.agent_a, args.checkpoint_a, args, parser, plan_weight=args.plan_prior_weight_a)
     opponent = _policy_factory(args.agent_b, args.checkpoint_b, args, parser, plan_weight=args.plan_prior_weight_b)
     names = (args.agent_a, args.agent_b)
     if names[0] == names[1]:
         names = (f"{names[0]}_a", f"{names[1]}_b")
     report = quick_eval(catalog, args.games, args.seed, contender=contender, opponent=opponent, names=names,
-                        backend=backend, parallel_games=args.parallel_games, double_buffer=args.double_buffer)
+                        backend=backend, parallel_games=args.parallel_games, double_buffer=args.double_buffer,
+                        search_rng=args.search_rng)
     report["catalog"] = source
     report["backend"] = "rust" if backend is not None else "python"
     report["parallel_games"] = args.parallel_games
@@ -294,6 +315,12 @@ def main() -> None:
     if "hybrid" in (args.agent_a, args.agent_b):
         report["search_tuning"] = {key: getattr(args, key) for key in
                                    ("candidates", "auto_candidates", "c_scale", "determinization_pool")}
+    if backend is not None and backend.profile is not None:
+        stages = ("determination_cpu", "step_cpu", "infoset_cpu", "unpack_wall")
+        report["native_stage_ms"] = {stage: backend.profile[stage] / 1e6 for stage in stages}
+        report["unpack_count"] = backend.profile["unpack_count"]
+    if backend is not None and "hybrid" in (args.agent_a, args.agent_b):
+        report["search_rng"] = args.search_rng
     if args.feature_samples:
         report.update(benchmark_features(catalog, args.seed, args.feature_samples, backend))
     payload = json.dumps(report, indent=2) + "\n"

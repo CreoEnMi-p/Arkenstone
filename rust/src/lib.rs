@@ -1,6 +1,8 @@
 mod acquisition;
 mod encoding;
+mod endgame;
 mod engine;
+mod gate;
 mod random;
 mod search;
 
@@ -9,9 +11,9 @@ use numpy::ndarray::{Array2, Array3};
 use numpy::{IntoPyArray, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use random::Random;
+use random::{Random, Xoshiro};
 use rayon::prelude::*;
-use search::{Config, ConfigWire, Leaf, Root, SearchResult};
+use search::{Config, ConfigWire, Leaf, Root, SearchResult, SearchRng};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -104,6 +106,24 @@ impl NativeCatalog {
 struct NativeObservation(Observation);
 
 impl NativeObservation {
+    fn policy_observation(&self) -> PyResult<&Observation> {
+        let obs = &self.0;
+        if obs.position.players.len() != 2 || obs.viewer != obs.position.active {
+            return Err(invalid("policy requires an active two-player observation"));
+        }
+        Ok(obs)
+    }
+
+    fn policy_mask(&self, mask: Mask) -> PyResult<&Observation> {
+        let obs = self.policy_observation()?;
+        if mask == 0 || mask & !obs.position.legal_mask(&obs.catalog, obs.deck_sizes) != 0 {
+            return Err(invalid(
+                "policy mask contains no actions or an illegal action",
+            ));
+        }
+        Ok(obs)
+    }
+
     fn wire(&self) -> ObservationWire {
         let obs = &self.0;
         let pos = &obs.position;
@@ -286,6 +306,63 @@ impl NativeObservation {
                     .any(|points| player.score + points >= pos.target))
     }
 
+    fn greedy_action(&self, mask: Mask) -> PyResult<usize> {
+        Ok(gate::greedy(self.policy_mask(mask)?, mask))
+    }
+
+    fn endgame_candidate(
+        &self,
+        horizon: [f64; 2],
+        threat_score: i64,
+        threat_probability: f64,
+    ) -> PyResult<bool> {
+        let obs = self.policy_observation()?;
+        Ok(
+            gate::near_endgame(obs, horizon, threat_score, threat_probability)
+                || endgame::has_private_finish(obs),
+        )
+    }
+
+    #[pyo3(signature = (mask, proven_only=false))]
+    fn solve_endgame(&self, mask: Mask, proven_only: bool) -> PyResult<Option<endgame::Tactic>> {
+        endgame::solve(self.policy_observation()?, mask, proven_only).map_err(invalid)
+    }
+
+    fn gate_reasons(
+        &self,
+        mask: Mask,
+        policy: Vec<f64>,
+        entropy: f64,
+        horizon: f64,
+        config: (f64, f64, i64, f64, f64),
+    ) -> PyResult<Vec<&'static str>> {
+        if policy.len() != ACTIONS {
+            return Err(invalid("gate requires a probability for each action"));
+        }
+        let (entropy_threshold, confidence, threat_score, threat_probability, disagreement) =
+            config;
+        Ok(gate::reasons(
+            self.policy_mask(mask)?,
+            mask,
+            &policy,
+            entropy,
+            horizon,
+            &gate::Config {
+                entropy: entropy_threshold,
+                confidence,
+                threat_score,
+                threat_probability,
+                disagreement,
+            },
+        ))
+    }
+
+    fn sample_lazy(&self, seed: u64) -> PyResult<NativeWorld> {
+        Ok(NativeWorld(
+            World::sample_lazy(&self.0, &self.0.unseen(), seed).map_err(invalid)?,
+        ))
+    }
+
     fn sample(&self, random_state: Vec<u32>) -> PyResult<(NativeWorld, Vec<u32>)> {
         let mut random = Random::from_state(random_state).map_err(invalid)?;
         let world = World::sample(&self.0, &mut random).map_err(invalid)?;
@@ -439,12 +516,18 @@ fn encode_batch<'py>(
     Ok(arrays(py, py.allow_threads(|| encode_rows(&rows, physics))))
 }
 
+#[derive(FromPyObject)]
+enum SearchRandom {
+    Mt19937(Vec<u32>),
+    Xoshiro(u64),
+}
+
 type SearchWire = (
     Py<NativeObservation>,
     Mask,
     Vec<f64>,
     f64,
-    Vec<u32>,
+    SearchRandom,
     ConfigWire,
 );
 
@@ -515,9 +598,13 @@ impl SearchBatch {
         let mut roots = Vec::with_capacity(requests.len());
         for (obs, mask, policy, value, random_state, config) in requests {
             let obs = obs.get().0.clone();
-            let random = Random::from_state(random_state).map_err(invalid)?;
+            let random = match random_state {
+                SearchRandom::Mt19937(state) => {
+                    SearchRng::from(Random::from_state(state).map_err(invalid)?)
+                }
+                SearchRandom::Xoshiro(seed) => SearchRng::Lazy(Xoshiro::new(seed)),
+            };
             let config = Config::try_from(config).map_err(invalid)?;
-            search::validate_root_legality(&obs, mask, &random).map_err(invalid)?;
             let mut root = Root::new(obs, mask, &policy, value, random, config).map_err(invalid)?;
             if profiling {
                 root.enable_profiling();
