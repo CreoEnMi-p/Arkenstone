@@ -98,4 +98,8 @@ python -m eval.search_ablation @cards --checkpoint results/run/best.pt `
 
 当前代码快照 `108fd8c` 重新编译 Rust 0.3.3 release 扩展后执行全量 pytest。共 144 项通过，0 失败、0 错误、0 跳过。覆盖 CUDA BF16、标准卡表和真实 Splendor-Zero 集成。Cargo fmt、Clippy 和 8 项 Rust 单测均通过。连续池通过 CUDA 编译模式的两波训练烟测，累计 16 局、16 次优化器更新。
 
-#27 并行分支 `7ff4675` 与本分支试合并时，`nn/models.py`、`train/gumbel_az.py` 和 `train/replay.py` 有共享文件冲突。连续回放线格式目前提供 #23 继承的训练列。
+## 与 #27 训练信号组合
+
+`--pool-slots` 可和 `--training-signals` 一起启用。连续池记录行动时可见的实体 ID，完赛时按该行动者的视角写入己方、对手或无人归属，空槽和不可见保留牌保留忽略标签。可选的对手响应从同局动作序列提取。显式开启搜索值或浅搜策略权重时，连续回放保留对应搜索目标。
+
+二进制回放默认仍使用 `ASP1`。开启归属或搜索值时使用 `ASP2`，在头部加字段位掩码，并在每行附带所需列。请使用与合并后代码匹配的 Rust 0.3.3 扩展。

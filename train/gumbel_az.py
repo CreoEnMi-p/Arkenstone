@@ -640,7 +640,7 @@ def main(argv: list[str] | None = None) -> None:
                 if args.pool_slots:
                     model.eval()
                     collection = self_play_pool(
-                        backend, leaf_runtime, _game_specs(args, rng), args, search, replay,
+                        backend, leaf_runtime, _game_specs(args, rng), args, search, replay, signals=signals,
                         on_game=lambda _index, positions, _blob: credit_game(positions),
                     )
                     if not collection["games"]:

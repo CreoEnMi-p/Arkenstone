@@ -37,7 +37,14 @@ struct Settings {
     endgame: bool,
     physics: bool,
     color: bool,
+    record_ownership: bool,
+    record_search_values: bool,
+    record_fast_policy: bool,
 }
+
+const OWNERSHIP_FIELD: u8 = 1;
+const SEARCH_VALUE_FIELD: u8 = 2;
+const IGNORE_OWNERSHIP: i8 = -100;
 
 impl Settings {
     fn cells(self) -> usize {
@@ -53,6 +60,7 @@ struct Frame {
     action: usize,
     deep: bool,
     policy: Vec<f64>,
+    search_value: f32,
 }
 
 struct Completed {
@@ -72,6 +80,7 @@ struct Game {
     completed: [u16; 2],
     hit: [u16; 2],
     frames: Vec<Frame>,
+    visible_entities: Vec<[Option<usize>; encoding::PLAYERS]>,
     tokens: Vec<f32>,
     deep: bool,
     search: Option<Root>,
@@ -98,6 +107,7 @@ impl Game {
             completed: [0; 2],
             hit: [u16::MAX; 2],
             frames: Vec::new(),
+            visible_entities: Vec::new(),
             tokens: Vec::new(),
             deep: false,
             search: None,
@@ -112,9 +122,13 @@ impl Game {
         })
     }
 
-    fn record(&mut self, mask: Mask, tokens: &[f32]) {
+    fn record(&mut self, obs: &Observation, mask: Mask, tokens: &[f32], settings: Settings) {
         self.tokens.extend_from_slice(tokens);
-        let pos = &self.world.position;
+        if settings.record_ownership {
+            self.visible_entities
+                .push(encoding::visible_ownership_ids(obs));
+        }
+        let pos = &obs.position;
         let reached = u8::from(pos.players[0].score >= pos.target)
             | (u8::from(pos.players[1].score >= pos.target) << 1);
         self.frames.push(Frame {
@@ -125,14 +139,24 @@ impl Game {
             action: 0,
             deep: self.deep,
             policy: Vec::new(),
+            search_value: f32::NAN,
         });
     }
 
-    fn step(&mut self, action: usize, policy: Vec<f64>) -> Result<(), &'static str> {
+    fn step(
+        &mut self,
+        action: usize,
+        policy: Vec<f64>,
+        search_value: f32,
+        settings: Settings,
+    ) -> Result<(), &'static str> {
         let frame = self.frames.last_mut().ok_or("missing replay frame")?;
         frame.action = action;
-        if frame.deep {
+        if frame.deep || settings.record_fast_policy {
             frame.policy = policy;
+        }
+        if settings.record_search_values {
+            frame.search_value = search_value;
         }
         let actor = self.world.position.active;
         let turn = self.world.position.turn;
@@ -150,28 +174,66 @@ impl Game {
         Ok(())
     }
 
+    fn ownership(&self, row: usize, actor: usize) -> impl Iterator<Item = i8> + '_ {
+        self.visible_entities[row]
+            .iter()
+            .enumerate()
+            .map(move |(index, id)| {
+                let Some(id) = id else {
+                    return IGNORE_OWNERSHIP;
+                };
+                self.world
+                    .position
+                    .players
+                    .iter()
+                    .position(|player| {
+                        if index < encoding::NOBLES {
+                            player.purchased.contains(id)
+                        } else {
+                            player.nobles.contains(id)
+                        }
+                    })
+                    .map_or(2, |owner| i8::from(owner != actor))
+            })
+    }
+
     fn finish(&self, settings: Settings) -> Completed {
         let pos = &self.world.position;
         let replay = pos.winners.as_ref().map(|winners| {
             // Header: magic, completed turns, first hits (65535 if censored),
             // signed score difference, then the winner bit mask.
             let cells = settings.cells();
+            let fields = (u8::from(settings.record_ownership) * OWNERSHIP_FIELD)
+                | (u8::from(settings.record_search_values) * SEARCH_VALUE_FIELD);
+            let row_bytes = cells * 4
+                + ACTIONS * 5
+                + 8
+                + usize::from(settings.record_ownership) * encoding::PLAYERS
+                + usize::from(settings.record_search_values) * 4;
             let mut wire =
-                Vec::with_capacity(21 + self.frames.len() * (cells * 4 + ACTIONS * 5 + 8));
-            wire.extend_from_slice(b"ASP1");
+                Vec::with_capacity(21 + usize::from(fields != 0) + self.frames.len() * row_bytes);
+            wire.extend_from_slice(if fields == 0 { b"ASP1" } else { b"ASP2" });
             for value in self.completed.into_iter().chain(self.hit) {
                 wire.extend_from_slice(&value.to_le_bytes());
             }
             wire.extend_from_slice(&(pos.players[0].score - pos.players[1].score).to_le_bytes());
             wire.push(winners.iter().map(|&seat| 1 << seat).sum());
-            for (frame, tokens) in self.frames.iter().zip(self.tokens.chunks_exact(cells)) {
+            if fields != 0 {
+                wire.push(fields);
+            }
+            for (row, (frame, tokens)) in self
+                .frames
+                .iter()
+                .zip(self.tokens.chunks_exact(cells))
+                .enumerate()
+            {
                 for &token in tokens {
                     wire.extend_from_slice(&token.to_le_bytes());
                 }
                 wire.extend((0..ACTIONS).map(|action| u8::from(frame.mask & bit(action) != 0)));
                 for action in 0..ACTIONS {
                     let one_hot = f64::from(action == frame.action);
-                    let value = if frame.deep {
+                    let value = if frame.deep || settings.record_fast_policy {
                         frame.policy.get(action).copied().unwrap_or(one_hot)
                     } else {
                         0.0
@@ -186,6 +248,12 @@ impl Game {
                 ]);
                 for value in frame.completed {
                     wire.extend_from_slice(&value.to_le_bytes());
+                }
+                if settings.record_ownership {
+                    wire.extend(self.ownership(row, frame.seat).map(|label| label as u8));
+                }
+                if settings.record_search_values {
+                    wire.extend_from_slice(&frame.search_value.to_le_bytes());
                 }
             }
             wire
@@ -216,14 +284,14 @@ impl Game {
                     continue;
                 }
                 let search = self.search.take().unwrap();
-                let (action, policy, _, visits, max_depth, mean_depth, _) =
+                let (action, policy, value, visits, max_depth, mean_depth, _) =
                     search.result_with_state(false)?;
                 let sims = visits.iter().sum::<usize>();
                 self.sims += sims;
                 self.depth_sum += mean_depth * sims as f64;
                 self.max_depth = self.max_depth.max(max_depth);
                 self.rng[self.world.position.active] = Some(search.into_rng());
-                self.step(action, policy)?;
+                self.step(action, policy, value as f32, settings)?;
                 continue;
             }
             if self.world.position.winners.is_some() || self.frames.len() >= settings.limit {
@@ -252,8 +320,8 @@ impl Game {
                     tokens,
                     &mut masks,
                 );
-                self.record(mask, tokens);
-                self.step(action, Vec::new())?;
+                self.record(&obs, mask, tokens, settings);
+                self.step(action, Vec::new(), f32::NAN, settings)?;
             } else {
                 self.root = Some((obs, mask));
                 return Ok(None);
@@ -270,7 +338,7 @@ impl Game {
     ) -> Result<(), &'static str> {
         let (obs, mask) = self.root.take().unwrap();
         self.issued = 0;
-        self.record(mask, tokens);
+        self.record(&obs, mask, tokens, settings);
         let mut policy = [0.0; ACTIONS];
         let top = actions(mask)
             .map(|a| logits[a])
@@ -442,7 +510,15 @@ impl SelfPlayPool {
 #[pymethods]
 impl SelfPlayPool {
     #[new]
-    fn new(catalog: &NativeCatalog, seeds: Vec<Seed>, settings: SettingsWire) -> PyResult<Self> {
+    #[pyo3(signature = (catalog, seeds, settings, *, record_ownership=false, record_search_values=false, record_fast_policy=false))]
+    fn new(
+        catalog: &NativeCatalog,
+        seeds: Vec<Seed>,
+        settings: SettingsWire,
+        record_ownership: bool,
+        record_search_values: bool,
+        record_fast_policy: bool,
+    ) -> PyResult<Self> {
         let (slots, fast, deep, deep_fraction, wave_samples, limit, endgame, physics, color) =
             settings;
         if slots == 0
@@ -474,6 +550,9 @@ impl SelfPlayPool {
                 endgame,
                 physics,
                 color,
+                record_ownership,
+                record_search_values,
+                record_fast_policy,
             },
         })
     }

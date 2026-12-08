@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, fields
 
+import numpy as np
 import torch
 
 from engine import ActorObservation, WorldState
@@ -181,13 +182,16 @@ class Batch:
                 yield field.name, column
 
 
-def next_opponent_actions(frames: tuple[Frame, ...]) -> torch.Tensor:
+def opponent_action_targets(seats: np.ndarray, actions: np.ndarray) -> np.ndarray:
     """Label every micro-step with the first action on the next opposing turn."""
-    actions = [IGNORE_TARGET] * len(frames)
-    response = IGNORE_TARGET
-    for index in range(len(frames) - 2, -1, -1):
-        current, following = frames[index], frames[index + 1]
-        if current.seat != following.seat:
-            response = following.action
-        actions[index] = response
-    return torch.tensor(actions, dtype=torch.int16)
+    next_turns = np.flatnonzero(seats[1:] != seats[:-1]) + 1
+    labels = np.full(len(seats), IGNORE_TARGET, dtype=np.int16)
+    if next_turns.size:
+        labels[:next_turns[-1]] = np.repeat(actions[next_turns], np.diff(next_turns, prepend=0))
+    return labels
+
+
+def next_opponent_actions(frames: tuple[Frame, ...]) -> torch.Tensor:
+    seats = np.fromiter((frame.seat for frame in frames), dtype=np.int8, count=len(frames))
+    actions = np.fromiter((frame.action for frame in frames), dtype=np.int16, count=len(frames))
+    return torch.from_numpy(opponent_action_targets(seats, actions))

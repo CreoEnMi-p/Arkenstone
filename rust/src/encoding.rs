@@ -10,8 +10,8 @@ pub const RAW: usize = 32;
 pub const WIDTH: usize = RAW + 10;
 const OWN: usize = MARKET;
 const OPP: usize = OWN + RESERVE_LIMIT;
-const NOBLES: usize = OPP + RESERVE_LIMIT;
-const PLAYERS: usize = NOBLES + MAX_NOBLES;
+pub(crate) const NOBLES: usize = OPP + RESERVE_LIMIT;
+pub(crate) const PLAYERS: usize = NOBLES + MAX_NOBLES;
 const BANK: usize = PLAYERS + 2;
 pub const ROWS: usize = BANK + 1;
 const COLOR_START: usize = ROWS;
@@ -20,6 +20,19 @@ const COLOR_SUPPLY_START: usize = 17;
 const COLOR_COST_START: usize = COLOR_SUPPLY_START + 3;
 pub const COLOR_ROWS: usize = COLOR_START + COLORS;
 const CANDIDATES: usize = MARKET + RESERVE_LIMIT;
+
+pub(crate) fn visible_ownership_ids(obs: &Observation) -> [Option<usize>; PLAYERS] {
+    let pos = &obs.position;
+    let mut ids = [None; PLAYERS];
+    ids[..OWN].copy_from_slice(&pos.market);
+    for (seat, start) in [(obs.viewer, OWN), (1 - obs.viewer, OPP)] {
+        for (index, reserve) in pos.players[seat].reserves.iter().enumerate() {
+            ids[start + index] = reserve.card;
+        }
+    }
+    ids[NOBLES..NOBLES + pos.nobles.len()].copy_from_slice(&pos.nobles);
+    ids
+}
 
 thread_local! {
     static DECK_TOTALS: RefCell<DeckTotals> = RefCell::new(DeckTotals::default());

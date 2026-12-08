@@ -17,7 +17,7 @@ from nn.native_inference import LeafEvaluator
 from search.gumbel import SearchConfig
 from search.gumbel_native import native_config
 from train.continuous import replay_columns
-from train.data import Batch, EpisodeTrace, Frame
+from train.data import Batch, EpisodeTrace, Frame, entity_ids, next_opponent_actions
 from train.replay import ReplayRing
 
 
@@ -39,9 +39,9 @@ def backend(catalog):
     return NativeBackend(native, catalog)
 
 
-def _play(backend, seeds, slots, capacity, limit):
+def _play(backend, seeds, slots, capacity, limit, **replay_fields):
     settings = (slots, 4, native_config(SearchConfig(8, depth=2)), 0.25, 3, limit, False, True, True)
-    pool = backend.module.SelfPlayPool(backend._catalog, seeds, settings)
+    pool = backend.module.SelfPlayPool(backend._catalog, seeds, settings, **replay_fields)
     tokens = np.empty((capacity, 31, 42), dtype=np.float32)
     masks = np.empty((capacity, ACTION_COUNT), dtype=np.bool_)
     results = {}
@@ -57,33 +57,67 @@ def _play(backend, seeds, slots, capacity, limit):
     return results
 
 
-def test_pool_seeds_and_replay_are_independent_of_slot_and_transfer_counts(backend):
+@pytest.mark.parametrize("record_targets", [False, True])
+def test_pool_seeds_and_replay_are_independent_of_slot_and_transfer_counts(backend, record_targets):
     seeds = [(i, 2**45 + i, 2**63 + i) for i in range(5)]
-    expected = _play(backend, seeds, slots=1, capacity=6, limit=1024)
-    actual = _play(backend, seeds, slots=3, capacity=2, limit=1024)
+    fields = dict(record_ownership=True, record_search_values=True, record_fast_policy=True) if record_targets else {}
+    expected = _play(backend, seeds, slots=1, capacity=6, limit=1024, **fields)
+    actual = _play(backend, seeds, slots=3, capacity=2, limit=1024, **fields)
     assert actual == expected
     assert all(game[-1] is not None for game in actual.values())
 
     for index, row in actual.items():
-        replay = replay_columns(row[-1], 31)
+        blob = row[-1]
+        assert blob[:4] == (b"ASP2" if record_targets else b"ASP1")
+        replay = replay_columns(blob, 31, opp_actions=record_targets)
         trace = EpisodeTrace(WorldState.new(backend.catalog, seed=seeds[index][0]))
         frames = []
         for tokens, mask, action in zip(replay["tokens"], replay["masks"], replay["actions"], strict=True):
             actor = trace.world.active_player
-            position = backend.pack(trace.world.get_observation(actor))
+            obs = trace.world.get_observation(actor)
+            position = backend.pack(obs)
             legal = trace.world.legal_mask()
             x, m = backend.encode([position], [legal], True, color_entities=True)
             np.testing.assert_array_equal(tokens, x[0])
             np.testing.assert_array_equal(mask, m[0])
-            frames.append(Frame(torch.from_numpy(x[0]), torch.from_numpy(m[0]), int(action), actor, trace.timing()))
+            ids = entity_ids(obs) if record_targets else None
+            frames.append(Frame(torch.from_numpy(x[0]), torch.from_numpy(m[0]), int(action), actor, trace.timing(), ids))
             trace.step(int(action))
-        batch = Batch.stack([trace.result().example(frame) for frame in frames])
-        for name in ("actions", "outcomes", "horizons", "horizon_valid", "score_diffs"):
-            np.testing.assert_array_equal(replay[name], getattr(batch, name).numpy())
+        terminal = trace.result(record_owners=record_targets)
+        batch = Batch.stack([terminal.example(frame) for frame in frames])
+        for name, target in batch.columns():
+            np.testing.assert_array_equal(replay[name], target.numpy())
+        if record_targets:
+            np.testing.assert_array_equal(replay["opp_actions"], next_opponent_actions(tuple(frames)).numpy())
+            np.testing.assert_array_equal(np.isnan(replay["search_values"]), replay["masks"].sum(axis=1) == 1)
+            assert (~replay["policy_mask"]).any()
+            np.testing.assert_allclose(replay["policy"].sum(axis=1), 1, atol=1e-6)
+        else:
+            assert not {"ownership", "opp_actions", "search_values"} & replay.keys()
         with ReplayRing(7) as ring:
             ring.append_columns(replay)
             assert ring.size == min(7, row[0])
             assert ring.cursor == row[0] % 7
+
+
+def test_continuous_training_applies_auxiliary_targets(backend, tmp_path):
+    from nn.checkpoints import load_checkpoint
+    from train.gumbel_az import main
+
+    main([
+        "--smoke", "--backend", "rust", "--device", "cpu", "--arch", "color_attention",
+        "--pool-slots", "2", "--inference-batch", "8", "--waves", "1", "--games-per-wave", "2",
+        "--warmup-games", "1", "--batch-size", "32", "--fast-simulations", "1", "--deep-simulations", "2",
+        "--eval-simulations", "1", "--no-final-eval", "--training-signals", "--opp-policy-weight", "0.1",
+        "--fast-policy-weight", "0.1", "--search-value-weight", "0.1", "--output-dir", str(tmp_path),
+    ])
+    model, metadata = load_checkpoint(tmp_path / "last.pt", load_training_state=True)
+    state = metadata["training_state"]
+    wave = state["progress"][-1]
+    assert model.config.wdl and model.config.hl_gauss
+    assert wave["games"] == 2 and wave["optimizer_steps"] > 0
+    assert wave["ownership_loss"] > 0 and wave["opp_policy_loss"] > 0
+    assert state["replay_seen"] == wave["positions"] and state["ema_weights"]
 
 
 def test_continuous_truncation_refills_and_discards_unfinished_replay(backend):
@@ -149,7 +183,7 @@ def test_quick_eval_unpadding_runs_policy_only_roots(backend, monkeypatch, devic
     if device == "cuda" and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
         pytest.skip("CUDA BF16 unavailable")
     torch.manual_seed(21)
-    model = build_model(ModelConfig("color_attention", d_model=32, n_layers=1)).to(device)
+    model = build_model(ModelConfig("color_attention", d_model=32, n_layers=1, wdl=True, hl_gauss=True)).to(device)
     packed_forward = model.forward_unpadded
     shapes = []
 
