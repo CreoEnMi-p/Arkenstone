@@ -78,7 +78,10 @@ def write_json(path: Path, value: dict) -> None:
     temporary.replace(path)
 
 
-def auxiliary_losses(prediction: Prediction, batch: Batch) -> tuple[torch.Tensor, torch.Tensor]:
+def auxiliary_losses(prediction: Prediction, batch: Batch, *,
+                     score_targets: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
     deadline_losses = F.binary_cross_entropy_with_logits(prediction.horizon_logits, batch.horizons, reduction="none")
     horizon = (deadline_losses * batch.horizon_valid).sum() / batch.horizon_valid.sum().clamp_min(1)
-    return horizon, F.smooth_l1_loss(prediction.score_diff, batch.score_diffs)
+    score = (F.smooth_l1_loss(prediction.score_diff, batch.score_diffs) if score_targets is None else
+             F.cross_entropy(prediction.score_diff.float(), score_targets))
+    return horizon, score
