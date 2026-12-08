@@ -1,4 +1,4 @@
-use crate::random::Random;
+use crate::random::{Random, Xoshiro};
 use smallvec::{smallvec, SmallVec};
 use std::sync::{Arc, LazyLock};
 
@@ -189,6 +189,98 @@ pub struct Position {
     pub winners: Option<Vec<usize>>,
 }
 
+impl Position {
+    fn eligible_nobles<'a>(&'a self, catalog: &'a Catalog) -> impl Iterator<Item = usize> + 'a {
+        let bonus = &self.players[self.active].bonuses;
+        self.nobles
+            .iter()
+            .enumerate()
+            .filter_map(move |(slot, card)| {
+                card.filter(|&noble| eligible(&catalog.nobles[noble], bonus))
+                    .map(|_| slot)
+            })
+    }
+
+    pub fn legal_mask(&self, catalog: &Catalog, decks: [usize; 3]) -> Mask {
+        let pos = self;
+        let player = &pos.players[pos.active];
+        match pos.phase {
+            Phase::Main => {
+                let mut bits = 0;
+                let mut stock = 0;
+                for (color, &count) in pos.bank[..GOLD].iter().enumerate() {
+                    if count != 0 {
+                        stock |= 1 << color;
+                    }
+                    if count >= DOUBLE_STOCK {
+                        bits |= bit(TAKE_DOUBLE + color);
+                    }
+                }
+                bits |= TAKE_MASKS[stock];
+                let can_reserve = player.reserves.len() < RESERVE_LIMIT;
+                let can_pay = |card: usize| {
+                    payment(&catalog.cards[card], &player.bonuses, &player.tokens)[GOLD]
+                        <= player.tokens[GOLD]
+                };
+                for (slot, card) in pos
+                    .market
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, card)| card.map(|card| (slot, card)))
+                {
+                    if can_reserve {
+                        bits |= bit(RESERVE_MARKET + slot);
+                    }
+                    if can_pay(card) {
+                        bits |= bit(BUY_MARKET + slot);
+                    }
+                }
+                for (slot, reserve) in player.reserves.iter().enumerate() {
+                    if can_pay(reserve.card.unwrap()) {
+                        bits |= bit(BUY_RESERVED + slot);
+                    }
+                }
+                if can_reserve {
+                    for (level, size) in decks.into_iter().enumerate() {
+                        if size != 0 {
+                            bits |= bit(RESERVE_DECK + level);
+                        }
+                    }
+                }
+                if bits == 0 {
+                    bit(PASS)
+                } else {
+                    bits
+                }
+            }
+            Phase::Discard => player
+                .tokens
+                .iter()
+                .enumerate()
+                .filter(|(_, count)| **count != 0)
+                .map(|(color, _)| bit(DISCARD + color))
+                .sum(),
+            Phase::Noble => self
+                .eligible_nobles(catalog)
+                .map(|slot| bit(CHOOSE_NOBLE + slot))
+                .sum(),
+            Phase::Payment => {
+                let paid = pos.payment.unwrap().tokens;
+                let mut bits = bit(CONFIRM_PAYMENT);
+                if player.tokens[GOLD] > paid[GOLD] {
+                    for (color, &count) in paid[..GOLD].iter().enumerate() {
+                        if count != 0 {
+                            bits |= bit(USE_GOLD + color);
+                        }
+                    }
+                }
+                bits
+            }
+            Phase::Terminal => 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Observation {
     pub catalog: Arc<Catalog>,
@@ -202,6 +294,39 @@ pub struct World {
     pub catalog: Arc<Catalog>,
     pub position: Position,
     pub decks: [Deck; 3],
+    draw_rngs: Option<[Xoshiro; 3]>,
+}
+
+pub struct Unseen(pub [Deck; 3]);
+
+impl Observation {
+    pub fn unseen(&self) -> Unseen {
+        let mut known: SmallVec<[bool; 128]> = smallvec![false; self.catalog.cards.len()];
+        for &card in self.position.market.iter().flatten() {
+            known[card] = true;
+        }
+        for player in &self.position.players {
+            for card in player
+                .purchased
+                .iter()
+                .copied()
+                .chain(player.reserves.iter().filter_map(|r| r.card))
+            {
+                known[card] = true;
+            }
+        }
+        Unseen(std::array::from_fn(|tier| {
+            self.catalog.levels[tier]
+                .iter()
+                .copied()
+                .filter(|&card| !known[card])
+                .collect()
+        }))
+    }
+}
+
+pub fn take_colors(action: usize) -> &'static [usize] {
+    &TAKES[action]
 }
 
 pub fn payment(card: &Card, bonuses: &Colors, tokens: &Gems) -> Gems {
@@ -305,6 +430,7 @@ impl World {
             catalog,
             position,
             decks,
+            draw_rngs: None,
         })
     }
 
@@ -322,146 +448,82 @@ impl World {
         Observation {
             catalog: Arc::clone(&self.catalog),
             position,
-            deck_sizes: std::array::from_fn(|index| self.decks[index].len()),
+            deck_sizes: self.deck_sizes(),
             viewer,
         }
     }
 
     pub fn sample(obs: &Observation, rng: &mut Random) -> Result<Self, &'static str> {
-        let mut position = obs.position.clone();
-        let mut known: SmallVec<[bool; 128]> = smallvec![false; obs.catalog.cards.len()];
-        for card in position.market.iter().flatten() {
-            known[*card] = true;
+        Self::sample_compatible(obs, &obs.unseen(), rng)
+    }
+
+    pub fn sample_compatible(
+        obs: &Observation,
+        unseen: &Unseen,
+        rng: &mut Random,
+    ) -> Result<Self, &'static str> {
+        let mut decks = unseen.0.clone();
+        for deck in &mut decks {
+            rng.shuffle(deck);
         }
-        for player in &position.players {
-            for card in player
-                .purchased
-                .iter()
-                .copied()
-                .chain(player.reserves.iter().filter_map(|r| r.card))
-            {
-                known[card] = true;
-            }
-        }
-        let mut decks = std::array::from_fn(|index| {
-            let mut deck: Deck = obs.catalog.levels[index]
-                .iter()
-                .copied()
-                .filter(|id| !known[*id])
-                .collect();
-            rng.shuffle(&mut deck);
-            deck
-        });
-        for player in &mut position.players {
+        Self::determinize(obs, decks, None)
+    }
+
+    pub fn sample_lazy(
+        obs: &Observation,
+        unseen: &Unseen,
+        seed: u64,
+    ) -> Result<Self, &'static str> {
+        let mut rng = Xoshiro::new(seed);
+        // Independent tier streams make cloned pooled worlds share the same
+        // draw order even when candidate actions draw from different tiers.
+        let draw_rngs = std::array::from_fn(|_| Xoshiro::new(rng.next()));
+        Self::determinize(obs, unseen.0.clone(), Some(draw_rngs))
+    }
+
+    fn determinize(
+        obs: &Observation,
+        decks: [Deck; 3],
+        draw_rngs: Option<[Xoshiro; 3]>,
+    ) -> Result<Self, &'static str> {
+        let mut world = Self {
+            catalog: Arc::clone(&obs.catalog),
+            position: obs.position.clone(),
+            decks,
+            draw_rngs,
+        };
+        for player in &mut world.position.players {
             for reserve in &mut player.reserves {
                 if reserve.card.is_none() {
                     reserve.card = Some(
-                        decks[reserve.level - 1]
-                            .pop()
+                        Self::draw(&mut world.decks, &mut world.draw_rngs, reserve.level - 1)
                             .ok_or("inconsistent hidden reserves")?,
                     );
                 }
             }
         }
-        if decks.iter().map(|deck| deck.len()).ne(obs.deck_sizes) {
+        if world.deck_sizes() != obs.deck_sizes {
             return Err("observation and catalog disagree on unseen cards");
         }
-        Ok(Self {
-            catalog: Arc::clone(&obs.catalog),
-            position,
-            decks,
-        })
+        Ok(world)
     }
 
-    fn eligible_nobles(&self) -> impl Iterator<Item = usize> + '_ {
-        let bonus = &self.position.players[self.position.active].bonuses;
-        self.position
-            .nobles
-            .iter()
-            .enumerate()
-            .filter_map(move |(slot, card)| {
-                card.filter(|&noble| eligible(&self.catalog.nobles[noble], bonus))
-                    .map(|_| slot)
-            })
+    pub fn deck_sizes(&self) -> [usize; 3] {
+        std::array::from_fn(|tier| self.decks[tier].len())
+    }
+
+    fn draw(decks: &mut [Deck; 3], rngs: &mut Option<[Xoshiro; 3]>, tier: usize) -> Option<usize> {
+        let deck = &mut decks[tier];
+        if let Some(rngs) = rngs {
+            if !deck.is_empty() {
+                return Some(deck.swap_remove(rngs[tier].below(deck.len())));
+            }
+        }
+        deck.pop()
     }
 
     pub fn legal_mask(&self) -> Mask {
-        let pos = &self.position;
-        let player = &pos.players[pos.active];
-        match pos.phase {
-            Phase::Main => {
-                let mut bits = 0;
-                let mut stock = 0;
-                for (color, &count) in pos.bank[..GOLD].iter().enumerate() {
-                    if count != 0 {
-                        stock |= 1 << color;
-                    }
-                    if count >= DOUBLE_STOCK {
-                        bits |= bit(TAKE_DOUBLE + color);
-                    }
-                }
-                bits |= TAKE_MASKS[stock];
-                let can_reserve = player.reserves.len() < RESERVE_LIMIT;
-                let can_pay = |card: usize| {
-                    payment(&self.catalog.cards[card], &player.bonuses, &player.tokens)[GOLD]
-                        <= player.tokens[GOLD]
-                };
-                for (slot, card) in pos
-                    .market
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(slot, card)| card.map(|card| (slot, card)))
-                {
-                    if can_reserve {
-                        bits |= bit(RESERVE_MARKET + slot);
-                    }
-                    if can_pay(card) {
-                        bits |= bit(BUY_MARKET + slot);
-                    }
-                }
-                for (slot, reserve) in player.reserves.iter().enumerate() {
-                    if can_pay(reserve.card.unwrap()) {
-                        bits |= bit(BUY_RESERVED + slot);
-                    }
-                }
-                if can_reserve {
-                    for (level, deck) in self.decks.iter().enumerate() {
-                        if !deck.is_empty() {
-                            bits |= bit(RESERVE_DECK + level);
-                        }
-                    }
-                }
-                if bits == 0 {
-                    bit(PASS)
-                } else {
-                    bits
-                }
-            }
-            Phase::Discard => player
-                .tokens
-                .iter()
-                .enumerate()
-                .filter(|(_, count)| **count != 0)
-                .map(|(color, _)| bit(DISCARD + color))
-                .sum(),
-            Phase::Noble => self
-                .eligible_nobles()
-                .map(|slot| bit(CHOOSE_NOBLE + slot))
-                .sum(),
-            Phase::Payment => {
-                let paid = pos.payment.unwrap().tokens;
-                let mut bits = bit(CONFIRM_PAYMENT);
-                if player.tokens[GOLD] > paid[GOLD] {
-                    for (color, &count) in paid[..GOLD].iter().enumerate() {
-                        if count != 0 {
-                            bits |= bit(USE_GOLD + color);
-                        }
-                    }
-                }
-                bits
-            }
-            Phase::Terminal => 0,
-        }
+        self.position.legal_mask(&self.catalog, self.deck_sizes())
     }
 
     pub fn step(&mut self, action: usize) -> Result<(), &'static str> {
@@ -497,7 +559,7 @@ impl World {
     }
 
     fn remove_market(&mut self, slot: usize) -> usize {
-        let refill = self.decks[slot / MARKET_WIDTH].pop();
+        let refill = Self::draw(&mut self.decks, &mut self.draw_rngs, slot / MARKET_WIDTH);
         std::mem::replace(&mut self.position.market[slot], refill).unwrap()
     }
 
@@ -520,7 +582,7 @@ impl World {
         } else if action < PASS {
             let hidden = action >= RESERVE_DECK;
             let card = if hidden {
-                self.decks[action - RESERVE_DECK].pop().unwrap()
+                Self::draw(&mut self.decks, &mut self.draw_rngs, action - RESERVE_DECK).unwrap()
             } else {
                 self.remove_market(action - RESERVE_MARKET)
             };
@@ -593,7 +655,7 @@ impl World {
             return;
         }
         let (first, multiple) = {
-            let mut eligible = self.eligible_nobles();
+            let mut eligible = self.position.eligible_nobles(&self.catalog);
             (eligible.next(), eligible.next().is_some())
         };
         if multiple {

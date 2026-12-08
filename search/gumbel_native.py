@@ -16,6 +16,7 @@ class NativeSearchRequest:
     policy: NeuralDecision
     rng: Random
     config: SearchConfig
+    search_rng: str = "mt19937"
 
 
 def _run_waves(searches, scorer, telemetry, profile, double_buffer):
@@ -61,7 +62,16 @@ def _run_waves(searches, scorer, telemetry, profile, double_buffer):
 def native_search_batch(backend, positions, requests, agent, telemetry=None, *, evaluator=None, double_buffer=False):
     rng_states = [request.rng.getstate() for request in requests]
     jobs = []
-    for position, request, (_, random_state, _) in zip(positions, requests, rng_states, strict=True):
+    seed_source = None
+    for index, (position, request, state) in enumerate(zip(positions, requests, rng_states, strict=True)):
+        random_state = state[1]
+        if getattr(request, "search_rng", "mt19937") == "xoshiro":
+            # Commit the seed draw only after all waves succeed, as with MT.
+            if seed_source is None:
+                seed_source = Random(0)
+            seed_source.setstate(state)
+            random_state = seed_source.getrandbits(64)
+            rng_states[index] = seed_source.getstate()
         config = request.config
         settings = (config.simulations, config.depth, config.candidates, config.value_weight,
                     config.gumbel_scale, config.q_norm == "minmax", config.turn_depth, config.c_visit,
@@ -87,8 +97,8 @@ def native_search_batch(backend, positions, requests, agent, telemetry=None, *, 
             for field, time in zip(fields, search.timings_ns(), strict=True):
                 profile[field] += time
     results = []
-    for index, (request, (version, _, gaussian)) in enumerate(zip(requests, rng_states, strict=True)):
+    for index, (request, (version, random_state, gaussian)) in enumerate(zip(requests, rng_states, strict=True)):
         action, policy, value, visits, max_depth, mean_depth, advanced = by_lane[index % lanes][index // lanes]
-        request.rng.setstate((version, tuple(advanced), gaussian))
+        request.rng.setstate((version, tuple(advanced) if advanced else random_state, gaussian))
         results.append(SearchResult(action, tuple(policy), value, tuple(visits), max_depth, mean_depth))
     return results
