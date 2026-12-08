@@ -84,6 +84,13 @@ impl TryFrom<ConfigWire> for Config {
 }
 
 impl Config {
+    pub fn with_simulations(self, simulations: usize) -> Self {
+        Self {
+            simulations,
+            ..self
+        }
+    }
+
     fn candidate_cap(self) -> Option<usize> {
         self.candidates.or_else(|| {
             self.auto_candidates
@@ -395,7 +402,7 @@ impl From<Random> for SearchRng {
 }
 
 impl SearchRng {
-    fn uniform(&mut self) -> f64 {
+    pub fn uniform(&mut self) -> f64 {
         match self {
             Self::Compatible(rng) => rng.uniform(),
             Self::Lazy(rng) => rng.uniform(),
@@ -428,6 +435,8 @@ pub struct Root {
     max_depth: usize,
     depth_total: usize,
     profile_ns: Option<[u64; 3]>,
+    wave_samples: usize,
+    stop_when_dominant: bool,
 }
 
 pub type SearchResult = (usize, Vec<f64>, f64, Vec<usize>, usize, f64, Vec<u32>);
@@ -505,6 +514,58 @@ impl Root {
             max_depth: 0,
             depth_total: 0,
             profile_ns: None,
+            wave_samples: 1,
+            stop_when_dominant: false,
+        })
+    }
+
+    pub fn set_schedule(
+        &mut self,
+        wave_samples: usize,
+        stop_when_dominant: bool,
+    ) -> Result<(), &'static str> {
+        if wave_samples == 0
+            || (stop_when_dominant && (self.config.gumbel_scale != 0.0 || wave_samples != 1))
+        {
+            return Err("dominance requires an unperturbed, single-sample wave schedule");
+        }
+        self.wave_samples = wave_samples;
+        self.stop_when_dominant = stop_when_dominant;
+        Ok(())
+    }
+
+    pub fn into_rng(self) -> SearchRng {
+        self.rng
+    }
+
+    // A future round can add at most all remaining backed-up values to
+    // either edge. Compare score differences so min-max normalization's
+    // shared center cancels. Keep a rounding margin at the decision boundary.
+    fn dominant(&self) -> Option<usize> {
+        if self.active.len() == 1 {
+            return self.active.first().copied();
+        }
+        let future = self.remaining as f64;
+        let edges = &self.edges[self.nodes[0].edges.clone()];
+        let most = edges.iter().map(|edge| edge.visits).max().unwrap_or(0) as f64;
+        let scale = self.config.value_weight * self.config.c_scale;
+        let low_scale = scale * (self.config.c_visit + most);
+        let high_scale = scale
+            * (self.config.c_visit + most + future)
+            * if self.config.minmax { 40.0 } else { 1.0 };
+        let low = |edge: &Edge| (edge.total - future) / (edge.visits as f64 + future);
+        let high = |edge: &Edge| (edge.total + future) / (edge.visits as f64 + future);
+        self.active.iter().copied().find(|&candidate| {
+            self.active
+                .iter()
+                .copied()
+                .filter(|&other| other != candidate)
+                .all(|other| {
+                    let prior = self.perturbed[candidate] - self.perturbed[other];
+                    let gap = low(&edges[candidate]) - high(&edges[other]);
+                    let multiplier = if gap >= 0.0 { low_scale } else { high_scale };
+                    prior + multiplier * gap > 1e-12 * (1.0 + prior.abs() + high_scale)
+                })
         })
     }
 
@@ -533,12 +594,20 @@ impl Root {
         self.active.truncate(self.active.len().div_ceil(2));
     }
 
-    // A wave has one simulation per surviving root action. Each root retains its
-    // own RNG stream and gets its backups before the following wave.
+    // Pending edges account for virtual visits inside each wave. A wave
+    // ends at a halving boundary even when its per-action quota is larger.
     pub fn prepare(&mut self) -> Result<Vec<Leaf>, &'static str> {
         let mut leaves = Vec::new();
         if self.remaining == 0 {
             return Ok(leaves);
+        }
+        if self.stop_when_dominant {
+            if let Some(winner) = self.dominant() {
+                self.active.clear();
+                self.active.push(winner);
+                self.remaining = 0;
+                return Ok(leaves);
+            }
         }
         if self.in_round == 0 {
             let count = self.active.len();
@@ -551,11 +620,14 @@ impl Root {
                 ((self.remaining - reserve) / count).min((self.remaining / (count * rounds)).max(1))
             };
         }
-        for index in 0..self.active.len() {
-            self.simulate(self.active[index], &mut leaves)?;
+        let samples = self.wave_samples.min(self.in_round);
+        for _ in 0..samples {
+            for index in 0..self.active.len() {
+                self.simulate(self.active[index], &mut leaves)?;
+            }
         }
-        self.in_round -= 1;
-        self.remaining -= self.active.len();
+        self.in_round -= samples;
+        self.remaining -= self.active.len() * samples;
         Ok(leaves)
     }
 
@@ -700,6 +772,10 @@ impl Root {
     }
 
     pub fn result(&self) -> Result<SearchResult, &'static str> {
+        self.result_with_state(true)
+    }
+
+    pub fn result_with_state(&self, include_rng: bool) -> Result<SearchResult, &'static str> {
         if !self.done() {
             return Err("search is still running");
         }
@@ -719,14 +795,19 @@ impl Root {
             policy[edge.action] = probability;
             visits[edge.action] = edge.visits;
         }
+        let simulations = visits.iter().sum::<usize>();
         Ok((
             winner.action,
             policy,
             winner.q(root.value),
             visits,
             self.max_depth,
-            self.depth_total as f64 / self.config.simulations as f64,
-            self.rng.state(),
+            self.depth_total as f64 / simulations.max(1) as f64,
+            if include_rng {
+                self.rng.state()
+            } else {
+                Vec::new()
+            },
         ))
     }
 }

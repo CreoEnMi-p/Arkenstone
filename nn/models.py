@@ -294,11 +294,28 @@ class EntityAttentionActorCritic(nn.Module):
         plan_tokens = tokens[:, self.config.entity_rows:]
         tokens = tokens[:, :self.config.entity_rows]
         present = tokens[..., 0].bool()
+        encoded = self._encode(tokens, self.token_kinds, present)
+        return self._readout(encoded, present, legal_mask, plan_tokens)
+
+    def _encode(self, tokens, kinds, present):
         embedded = self.input_projection(tokens[..., :self.input_width])
-        encoded = embedded + self.type_embedding(self.token_kinds).to(embedded.dtype)
+        encoded = embedded + self.type_embedding(kinds).to(embedded.dtype)
         for block in self.blocks:
             encoded = block(encoded, present)
-        encoded = _rms_norm(encoded, self.norm.weight) if self.config.color_entities else self.norm(encoded)
+        return _rms_norm(encoded, self.norm.weight) if self.config.color_entities else self.norm(encoded)
+
+    def forward_unpadded(self, tokens, legal_mask, indices):
+        """Run attention and FFN on equal-length groups of present entities."""
+        if not self.config.color_entities or self.plans is not None or self.training:
+            raise ValueError("unpadding requires Color-Attention inference without plan tokens")
+        present = tokens[..., 0].bool()
+        selected = tokens.gather(1, indices.unsqueeze(-1).expand(-1, -1, tokens.shape[-1]))
+        encoded = self._encode(selected, self.token_kinds[indices], torch.ones_like(indices, dtype=torch.bool))
+        slots = indices.unsqueeze(-1).expand_as(encoded)
+        dense = encoded.new_zeros(tokens.shape[0], tokens.shape[1], encoded.shape[-1]).scatter(1, slots, encoded)
+        return self._readout(dense, present, legal_mask, None)[0]
+
+    def _readout(self, encoded, present, legal_mask, plan_tokens):
         mean = (encoded * present.unsqueeze(-1)).sum(dim=1) / present.sum(dim=1, keepdim=True)
         context = self.context(torch.cat((encoded[:, BANK_SLOT], encoded[:, PLAYER_START], mean), dim=-1))
         plan_values = None

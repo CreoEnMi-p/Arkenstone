@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import dataclass
 from time import perf_counter_ns
 
+import numpy as np
 import torch
 from torch.nn.modules.batchnorm import _BatchNorm
 
@@ -96,7 +97,7 @@ class NativeEvaluator:
     heads. Leaf batches copy only logits and value to the host.
     """
 
-    def __init__(self, agent, *, profile=None):
+    def __init__(self, agent, *, profile=None, leaf_runtime=None):
         self.agent = agent
         model = agent.model
         self.independent_batches = (
@@ -106,6 +107,7 @@ class NativeEvaluator:
         )
         self.use_graph = self.independent_batches and agent.device.type == "cuda" and agent.amp
         self.profile = profile
+        self.leaf_runtime = leaf_runtime
         self._captured = {}
         self._revision = None
 
@@ -191,3 +193,82 @@ class NativeEvaluator:
     def predict_root(self, tokens, masks):
         self.refresh_weights()
         return self.launch(tokens, masks, root=True).result()
+
+
+class LeafEvaluator:
+    """Run one combined root/leaf inference batch with reusable buffers.
+
+    Rust writes directly into the NumPy views of the host inputs. The caller
+    consumes returned rows before starting another batch.
+    """
+
+    def __init__(self, agent, capacity, *, compile_model=False, unpadding=False):
+        if capacity < 1:
+            raise ValueError("inference capacity must be positive")
+        model = agent.model
+        if unpadding and (not model.config.color_entities or model.config.plan is not None):
+            raise ValueError("unpadding requires the Color-Attention layout without plan tokens")
+        if compile_model and agent.device.type != "cuda":
+            raise ValueError("reduce-overhead compilation requires CUDA")
+        if compile_model and unpadding:
+            raise ValueError("select dense compilation or variable-length unpadding for this evaluator")
+        self.agent = agent
+        self.capacity = capacity
+        self.unpadding = unpadding
+        self.fixed = compile_model
+        self.compiled = torch.compile(model, mode="reduce-overhead", dynamic=False, fullgraph=True) if compile_model else model
+        pinned = agent.device.type == "cuda"
+        entities = model.config.entity_rows
+        from .encoding import PHYSICS_WIDTH, RAW_WIDTH
+
+        self.tokens = torch.empty((capacity, entities, RAW_WIDTH + PHYSICS_WIDTH), dtype=torch.float32, pin_memory=pinned)
+        self.masks = torch.empty((capacity, ACTION_COUNT), dtype=torch.bool, pin_memory=pinned)
+        self.token_view = self.tokens.numpy()
+        self.mask_view = self.masks.numpy()
+        self.output = torch.empty(capacity * (ACTION_COUNT + 1), dtype=torch.float32, pin_memory=pinned)
+        self.device_tokens = torch.empty_like(self.tokens, device=agent.device) if pinned else self.tokens
+        self.device_masks = torch.empty_like(self.masks, device=agent.device) if pinned else self.masks
+        self.inference_rows = 0
+        self.valid_rows = 0
+
+    @torch.inference_mode()
+    def evaluate(self, count):
+        if not 0 < count <= self.capacity:
+            raise ValueError("inference row count is outside the buffer")
+        width = self.capacity if self.fixed else count
+        if width > count:
+            self.tokens[count:width].copy_(self.tokens[:1].expand(width - count, -1, -1))
+            self.masks[count:width].copy_(self.masks[:1].expand(width - count, -1))
+        x, masks = self.device_tokens[:width], self.device_masks[:width]
+        if self.agent.device.type == "cuda":
+            x.copy_(self.tokens[:width], non_blocking=True)
+            masks.copy_(self.masks[:width], non_blocking=True)
+        with torch.autocast(self.agent.device.type, dtype=torch.bfloat16, enabled=self.agent.amp,
+                            cache_enabled=False):
+            if self.unpadding:
+                logits, values = self._unpadded(x, masks, width)
+            else:
+                prediction = self.compiled(x, masks)
+                logits, values = prediction.logits, prediction.value
+        # A single blocking copy also fences reuse of the pinned inputs.
+        output = self.output[:count * (ACTION_COUNT + 1)]
+        output.copy_(torch.cat((logits[:count].flatten(), values[:count])), non_blocking=False)
+        self.inference_rows += width
+        self.valid_rows += count
+        split = count * ACTION_COUNT
+        return output[:split].reshape(count, ACTION_COUNT).numpy(), output[split:].numpy()
+
+    def _unpadded(self, tokens, masks, count):
+        present = self.token_view[:count, :, 0] != 0
+        lengths = present.sum(axis=1)
+        logits = torch.empty((count, ACTION_COUNT), device=tokens.device)
+        values = torch.empty(count, device=tokens.device)
+        for length in np.unique(lengths):
+            subset = np.flatnonzero(lengths == length)
+            compact = np.nonzero(present[subset])[1].reshape(len(subset), length)
+            rows = torch.from_numpy(subset).to(tokens.device)
+            indices = torch.from_numpy(compact).to(tokens.device)
+            prediction = self.agent.model.forward_unpadded(tokens[rows], masks[rows], indices)
+            logits.index_copy_(0, rows, prediction.logits)
+            values.index_copy_(0, rows, prediction.value)
+        return logits, values

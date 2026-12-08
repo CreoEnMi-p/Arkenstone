@@ -1,7 +1,9 @@
 use crate::acquisition::minimum_turns;
 use crate::engine::*;
+use rustc_hash::FxHasher;
 use smallvec::SmallVec;
 use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Weak};
 
 pub const RAW: usize = 32;
@@ -54,7 +56,7 @@ impl Plan {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Clock {
     pub lower: Option<i64>,
     pub projected: Option<i64>,
@@ -62,6 +64,7 @@ pub struct Clock {
     pub frontier: Vec<(i64, i64)>,
 }
 
+#[derive(Clone)]
 pub struct Physics {
     pub clock: Clock,
     pub market_turns: [Option<i64>; MARKET],
@@ -101,6 +104,118 @@ pub fn physics(obs: &Observation, seat: usize, with_frontier: bool) -> Physics {
     })
 }
 
+// Payment adjustments and many parent/child transitions leave a seat's
+// physics inputs unchanged. Match the complete dependency set, even on a
+// hash collision, and omit turn, actor, phase, and the other seat's hand.
+#[derive(Eq, Hash, PartialEq)]
+struct PhysicsKey {
+    catalog: usize,
+    target: i64,
+    market: [Option<usize>; MARKET],
+    nobles: SmallVec<[Option<usize>; MAX_NOBLES]>,
+    reserve_sources: usize,
+    reserved: SmallVec<[Option<usize>; RESERVE_LIMIT]>,
+    bank: Gems,
+    held: Gems,
+    bonus: Colors,
+    score: i64,
+}
+
+struct PhysicsEntry {
+    key: PhysicsKey,
+    _catalog: Arc<Catalog>,
+    value: Physics,
+}
+
+thread_local! {
+    static PHYSICS_CACHE: std::cell::RefCell<[Option<PhysicsEntry>; 32]> = std::cell::RefCell::new(
+        std::array::from_fn(|_| None),
+    );
+    static TURN_CACHE: std::cell::RefCell<[(u64, i8); 1024]> = const {
+        std::cell::RefCell::new([(u64::MAX, -1); 1024])
+    };
+}
+
+fn cached_physics(obs: &Observation, seat: usize) -> Physics {
+    let pos = &obs.position;
+    let player = &pos.players[seat];
+    let key = PhysicsKey {
+        catalog: Arc::as_ptr(&obs.catalog) as usize,
+        target: pos.target,
+        market: pos.market,
+        nobles: pos.nobles.clone(),
+        reserve_sources: obs.deck_sizes.iter().sum(),
+        reserved: player.reserves.iter().map(|r| r.card).collect(),
+        bank: pos.bank,
+        held: player.tokens,
+        bonus: player.bonuses,
+        score: player.score,
+    };
+    let mut hash = FxHasher::default();
+    key.hash(&mut hash);
+    PHYSICS_CACHE.with_borrow_mut(|cache| {
+        let entry = &mut cache[hash.finish() as usize & 31];
+        if let Some(previous) = entry.as_ref().filter(|previous| previous.key == key) {
+            return previous.value.clone();
+        }
+        let value = physics(obs, seat, false);
+        *entry = Some(PhysicsEntry {
+            key,
+            _catalog: Arc::clone(&obs.catalog),
+            value: value.clone(),
+        });
+        value
+    })
+}
+
+fn cached_turns(
+    cost: &Colors,
+    bonuses: &Colors,
+    held: &Gems,
+    bank: &Gems,
+    reserve: i64,
+) -> Option<i64> {
+    let net: Colors = std::array::from_fn(|color| (cost[color] - bonuses[color]).max(0));
+    let colored = &held[..GOLD];
+    let stock = &bank[..GOLD];
+    let compute = || {
+        minimum_turns(
+            &net,
+            &[0; COLORS],
+            colored.try_into().unwrap(),
+            stock.try_into().unwrap(),
+            held[GOLD],
+            reserve,
+        )
+    };
+    let mut key = 0_u64;
+    for (&value, bits) in net
+        .iter()
+        .chain(colored)
+        .zip(std::iter::repeat_n(4, 2 * COLORS))
+        .chain(
+            stock
+                .iter()
+                .chain([&held[GOLD], &reserve])
+                .zip(std::iter::repeat_n(3, COLORS + 2)),
+        )
+    {
+        if !(0..1_i64 << bits).contains(&value) {
+            return compute();
+        }
+        key = (key << bits) | value as u64;
+    }
+    let slot = crate::random::mix64(key) as usize & 1023;
+    TURN_CACHE.with_borrow_mut(|cache| {
+        let (old_key, value) = &mut cache[slot];
+        if *old_key != key {
+            *value = compute().map_or(-1, |value| value as i8);
+            *old_key = key;
+        }
+        (*value >= 0).then_some(i64::from(*value))
+    })
+}
+
 type SecondLegs = (Gems, i64, [Option<i64>; CANDIDATES]);
 
 fn physics_with_plans(
@@ -117,12 +232,11 @@ fn physics_with_plans(
         .min((RESERVE_LIMIT - player.reserves.len()) as i64)
         .min(sources);
     let costs = |id: usize| {
-        minimum_turns(
+        cached_turns(
             &obs.catalog.cards[id].cost,
             &player.bonuses,
-            player.tokens[..GOLD].try_into().unwrap(),
-            pos.bank[..GOLD].try_into().unwrap(),
-            player.tokens[GOLD],
+            &player.tokens,
+            &pos.bank,
             reserve,
         )
     };
@@ -340,7 +454,7 @@ pub fn encode(
     for action in actions(mask) {
         legal[action] = true;
     }
-    let prior = domain.then(|| seats.map(|seat| physics(obs, seat, false)));
+    let prior = domain.then(|| seats.map(|seat| cached_physics(obs, seat)));
     let pending = pos.payment.map(|payment| payment.action);
     for (slot, id) in pos.market.iter().enumerate() {
         if let Some(id) = *id {

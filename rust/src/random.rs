@@ -8,6 +8,45 @@ pub struct Random {
 }
 
 impl Random {
+    pub fn from_seed(seed: u64) -> Self {
+        // CPython initializes MT from little-endian 32-bit limbs of the integer.
+        let key = [seed as u32, (seed >> 32) as u32];
+        let key = &key[..if key[1] == 0 { 1 } else { 2 }];
+        let mut state = [0_u32; SIZE];
+        state[0] = 19_650_218;
+        for i in 1..SIZE {
+            let value = state[i - 1];
+            state[i] = 1_812_433_253_u32
+                .wrapping_mul(value ^ (value >> 30))
+                .wrapping_add(i as u32);
+        }
+        let mut i = 1;
+        for j in 0..SIZE {
+            let value = state[i - 1];
+            let limb = j % key.len();
+            state[i] = (state[i] ^ (value ^ (value >> 30)).wrapping_mul(1_664_525))
+                .wrapping_add(key[limb])
+                .wrapping_add(limb as u32);
+            i += 1;
+            if i == SIZE {
+                state[0] = state[SIZE - 1];
+                i = 1;
+            }
+        }
+        for _ in 0..SIZE - 1 {
+            let value = state[i - 1];
+            state[i] = (state[i] ^ (value ^ (value >> 30)).wrapping_mul(1_566_083_941))
+                .wrapping_sub(i as u32);
+            i += 1;
+            if i == SIZE {
+                state[0] = state[SIZE - 1];
+                i = 1;
+            }
+        }
+        state[0] = 0x8000_0000;
+        Self { state, index: SIZE }
+    }
+
     pub fn from_state(words: Vec<u32>) -> Result<Self, &'static str> {
         if words.len() != SIZE + 1 || words[SIZE] as usize > SIZE {
             return Err("invalid Random state");

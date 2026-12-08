@@ -30,21 +30,24 @@ P1 = 1 / (1 + 10 ** (-15 / 400))
 ALPHA = BETA = 0.05
 
 
-def _pair_log_ratio(points: int) -> float:
+def _pair_log_ratio(points: int, p0=P0, p1=P1) -> float:
     # Interpolate the Bernoulli likelihood ratio between all-loss and
     # all-win pairs. Each pair is one bounded score, including draws.
-    return log1p((P1 - P0) * (points / 4 - P0) / (P0 * (1 - P0)))
+    return log1p((p1 - p0) * (points / 4 - p0) / (p0 * (1 - p0)))
 
 
 def _run_arm(catalog, model, backend, args, baseline, arm, seed, checkpoint_report):
-    def factory(config):
+    def factory(config, wave_samples=1):
         def create(policy_seed):
             return HybridAgent(NeuralAgent(model, amp=args.amp), seed=policy_seed, mode="always",
-                               endgame=False, search=config)
+                               endgame=False, search=config, wave_samples=wave_samples)
         return create
 
-    experiment = replace(baseline, **ARMS[arm])
-    contender, opponent = factory(experiment), factory(baseline)
+    experiment = replace(baseline, **ARMS.get(arm, {}))
+    wave_samples = args.wave_samples if arm == "wave_compaction" else 1
+    elo = (-5.0, 0.0) if arm == "wave_compaction" else (0.0, 15.0)
+    p0, p1 = (1 / (1 + 10 ** (-rating / 400)) for rating in elo)
+    contender, opponent = factory(experiment, wave_samples), factory(baseline)
     rng = Random(seed)
     results = []
     outcomes = Counter()
@@ -66,7 +69,7 @@ def _run_arm(catalog, model, backend, args, baseline, arm, seed, checkpoint_repo
             metrics = [next(telemetry) for _ in range(4)]
             pair_points = sum(OUTCOME_POINTS[game["outcome"]] for game in games)
             bins[pair_points] += 1
-            llr += _pair_log_ratio(pair_points)
+            llr += _pair_log_ratio(pair_points, p0, p1)
             outcomes.update(game["outcome"] for game in games)
             score_diff += sum(game["score_diff"] for game in games)
             for row in metrics:
@@ -82,6 +85,7 @@ def _run_arm(catalog, model, backend, args, baseline, arm, seed, checkpoint_repo
         total = 2 * len(results)
         checkpoint_report({
             "seed": seed, "search": asdict(experiment), "pairs": len(results),
+            "wave_samples": wave_samples, "elo_hypotheses": elo,
             "wins": outcomes["wins"], "losses": outcomes["losses"], "draws": outcomes["draws"],
             "win_rate": outcomes["wins"] / total,
             "score_rate": (outcomes["wins"] + 0.5 * outcomes["draws"]) / total,
@@ -104,9 +108,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--pairs", type=int, default=128, help="Maximum independent board pairs per arm")
     parser.add_argument("--batch-pairs", type=int, default=32)
     parser.add_argument("--parallel-games", type=int, default=64)
-    parser.add_argument("--arm", choices=ARMS, help="Run only one treatment against the shared baseline")
+    parser.add_argument("--arm", choices=(*ARMS, "wave_compaction"), help="Run only one treatment against the shared baseline")
+    parser.add_argument("--wave-samples", type=int, default=8, help="Parallel simulations for the wave_compaction arm")
     args = parser.parse_args(argv)
-    if min(args.simulations, args.pairs, args.batch_pairs, args.parallel_games) < 1:
+    if min(args.simulations, args.pairs, args.batch_pairs, args.parallel_games, args.wave_samples) < 1:
         parser.error("search, pair and parallel game counts must be positive")
     if args.rust_threads is not None and args.rust_threads < 1:
         parser.error("--rust-threads must be positive")
@@ -120,21 +125,24 @@ def main(argv: list[str] | None = None) -> None:
         native = load_native(args.backend, color_entities=model.config.color_entities)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
+    if args.arm == "wave_compaction" and (native is None or not hasattr(native, "SelfPlayPool")):
+        parser.error("wave compaction requires a rebuilt Rust backend")
     if native is not None and model.config.plan is not None:
         parser.error("pass --backend python to evaluate a checkpoint with plan encoding")
     backend = None if native is None else NativeBackend(native, catalog, args.rust_threads)
 
-    baseline = SearchConfig(args.simulations, c_scale=1.0, auto_candidates=False, determinization_pool=0)
+    compact = args.arm == "wave_compaction"
+    baseline = SearchConfig(args.simulations, c_scale=1.0, auto_candidates=compact, determinization_pool=0)
     report = {
         "runtime": argument_metadata(args, source, device), "backend": "rust" if native else "python",
         "baseline": asdict(baseline),
         "sha256": {key: sha256(getattr(args, key).read_bytes()).hexdigest()
                    for key in ("checkpoint", "cards", "nobles")},
-        "sprt": {"elo": [0, 15], "alpha": ALPHA, "beta": BETA, "llr_bounds": [log(BETA), log(1 / ALPHA)]},
+        "sprt": {"elo": [-5, 0] if compact else [0, 15], "alpha": ALPHA, "beta": BETA, "llr_bounds": [log(BETA), log(1 / ALPHA)]},
         "arms": {},
     }
     seeds = Random(args.seed)
-    for arm in ARMS:
+    for arm in (*ARMS, "wave_compaction") if compact else ARMS:
         seed = seeds.getrandbits(64)
         if args.arm is not None and args.arm != arm:
             continue

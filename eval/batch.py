@@ -5,7 +5,8 @@ from collections import defaultdict
 from agents import GreedyAgent, RandomAgent
 
 
-def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False, search_rng="mt19937"):
+def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False, search_rng="mt19937",
+                 compile_model=False, unpadding=False, inference_batch=256):
     def observation(obs, position):
         return backend.unpack(position) if obs is None else obs
 
@@ -13,7 +14,11 @@ def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False, 
     groups = defaultdict(list)
     for index, (policy, obs, mask, position) in enumerate(cases):
         neural = getattr(policy, "neural", policy)
-        if position is not None and type(policy) is GreedyAgent:
+        if position is not None and hasattr(policy, "select_native"):
+            actions[index] = policy.select_native(backend, position, mask, telemetry, search_rng=search_rng,
+                                                  wave_samples=policy.wave_samples,
+                                                  dominant_stop=policy.dominant_stop)
+        elif position is not None and type(policy) is GreedyAgent:
             actions[index] = position.greedy_action(mask.bits)
         elif type(policy) is RandomAgent:
             actions[index] = policy.select_action(obs, mask)
@@ -43,7 +48,7 @@ def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False, 
 
     from agents.hybrid import HybridAgent, HybridDecision
     from nn.models import Prediction
-    from nn.native_inference import NativeEvaluator
+    from nn.native_inference import LeafEvaluator, NativeEvaluator
     from search.gumbel import SearchRequest, gumbel_search_batch
     from search.gumbel_native import NativeSearchRequest, native_search_batch
 
@@ -54,13 +59,18 @@ def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False, 
         guided = any(isinstance(policy, HybridAgent) and policy.search.plan_prior_weight for policy, *_ in rows)
         python = backend is None or config.plan is not None or guided
         if python:
+            if compile_model or unpadding:
+                raise ValueError("buffered evaluation requires a native model without plan tokens")
             inputs = [(observation(obs, position), mask) for _, obs, mask, position in rows]
             prediction = scorer.predict_observations(inputs)
         else:
             tokens, masks = backend.encode([position for *_, position in rows],
                                             [mask for _, _, mask, _ in rows], config.physics_enabled, color_entities=config.color_entities)
             if key not in evaluators:
-                evaluators[key] = NativeEvaluator(scorer)
+                runtime = None
+                if compile_model or unpadding:
+                    runtime = LeafEvaluator(scorer, inference_batch, compile_model=compile_model, unpadding=unpadding)
+                evaluators[key] = NativeEvaluator(scorer, leaf_runtime=runtime)
             if all(neural.temperature == 0 for _, neural in group):
                 prediction = evaluators[key].predict_root(tokens, masks)
             else:
@@ -88,13 +98,23 @@ def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False, 
         if pending:
             requests = [request for *_, request in pending]
             if python:
-                if search_rng == "xoshiro":
-                    raise ValueError("xoshiro search requires a model supported by native search")
+                if search_rng == "xoshiro" or any(policy.wave_samples != 1 or policy.dominant_stop
+                                                  for _, policy, *_ in pending):
+                    raise ValueError("native search settings require a model supported by native search")
                 results = gumbel_search_batch(requests, scorer, telemetry)
             else:
-                results = native_search_batch(backend, [position for _, _, _, position, _ in pending],
-                                              requests, scorer, telemetry, evaluator=evaluators[key],
-                                              double_buffer=double_buffer)
+                schedules = defaultdict(list)
+                for i, (_, policy, *_rest) in enumerate(pending):
+                    schedules[(policy.wave_samples, policy.dominant_stop)].append(i)
+                results = [None] * len(pending)
+                for (samples, stop), indices in schedules.items():
+                    outcome = native_search_batch(
+                        backend, [pending[i][3] for i in indices], [requests[i] for i in indices],
+                        scorer, telemetry, evaluator=evaluators[key], double_buffer=double_buffer,
+                        wave_samples=samples, dominant_stop=stop,
+                    )
+                    for i, result in zip(indices, outcome, strict=True):
+                        results[i] = result
             for (index, policy, reasons, _, _), result in zip(pending, results, strict=True):
                 actions[index] = policy.finish_search(result, reasons).action
     return actions

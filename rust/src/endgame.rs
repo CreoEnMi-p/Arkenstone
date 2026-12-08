@@ -293,3 +293,31 @@ pub fn solve(
     }
     Ok(None)
 }
+
+pub fn proven_candidate(obs: &Observation) -> bool {
+    let pos = &obs.position;
+    let player = &pos.players[obs.viewer];
+    let reserved = player
+        .reserves
+        .iter()
+        .filter_map(|r| r.card)
+        .map(|card| obs.catalog.cards[card].points);
+    let market = pos
+        .market
+        .iter()
+        .flatten()
+        .map(|&card| obs.catalog.cards[card].points);
+    let card_points = market.chain(reserved.clone()).max().unwrap_or_default();
+    let noble_points = pos
+        .nobles
+        .iter()
+        .flatten()
+        .map(|&noble| obs.catalog.nobles[noble].points)
+        .max()
+        .unwrap_or_default();
+    player.score + card_points + noble_points >= pos.target
+        || (obs.viewer != pos.first
+            && reserved
+                .into_iter()
+                .any(|points| player.score + points >= pos.target))
+}
