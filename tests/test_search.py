@@ -211,6 +211,44 @@ def test_search_uses_exact_budget_and_legal_distribution(catalog, simulations, m
     assert all(result.probabilities[i] == result.visits[i] == 0 for i in range(ACTION_COUNT) if not mask[i])
 
 
+@pytest.mark.parametrize(("budget", "width"), [(16, 6), (128, 12)])
+def test_auto_candidate_cap_respects_explicit_width_and_budget(catalog, budget, width):
+    world = WorldState.new(catalog, seed=12)
+    mask, obs = world.legal_mask(), world.get_observation(0)
+    neural = _agent()
+    policy = neural.decide(obs, mask)
+    assert mask.bits.bit_count() > width
+    for explicit in (None, 3):
+        config = SearchConfig(budget, depth=1, auto_candidates=True, candidates=explicit)
+        result = gumbel_search(obs, mask, policy, neural, Random(41), config)
+        assert sum(v > 0 for v in result.visits) == (width if explicit is None else explicit)
+        assert sum(result.visits) == budget and mask[result.action]
+
+
+def test_world_pool_restarts_from_unmodified_worlds_for_each_root(catalog, monkeypatch):
+    world = WorldState.new(catalog, seed=12)
+    obs = world.get_observation(0)
+    mask = LegalMask(1 << Action.RESERVE_MARKET)
+    neural = _agent()
+    policy = neural.decide(obs, mask)
+    original = WorldState.sample
+    snapshots = []
+
+    def sample(observation, rng):
+        sampled = original(observation, rng)
+        snapshots.append((sampled, sampled.clone()))
+        return sampled
+
+    monkeypatch.setattr(WorldState, "sample", sample)
+    config = SearchConfig(16, depth=3, determinization_pool=2)
+    first = gumbel_search(obs, mask, policy, neural, Random(41), config)
+    second = gumbel_search(obs, mask, policy, neural, Random(41), config)
+    assert len(snapshots) == 2 * config.determinization_pool
+    assert all(world == snapshot for world, snapshot in snapshots)
+    assert first == second and first.max_depth > 1
+    assert first.visits[Action.RESERVE_MARKET] == config.simulations
+
+
 def test_batch_predictions_match_single_rows_and_gate_can_skip(catalog):
     worlds = [WorldState.new(catalog, seed=seed) for seed in (3, 4, 5)]
     leaves = [(world.get_observation(0), world.legal_mask()) for world in worlds]
@@ -389,7 +427,9 @@ def test_final_halving_compares_equal_visits_before_spending_leftover_budget(mon
     assert result.probabilities[light] > result.probabilities[heavy]
 
 
-@pytest.mark.parametrize("invalid", [{"value_weight": float("inf")}, {"gumbel_scale": -1}, {"q_norm": "zscore"}])
+@pytest.mark.parametrize("invalid", [
+    {"value_weight": float("inf")}, {"gumbel_scale": -1}, {"q_norm": "zscore"}, {"determinization_pool": -1},
+])
 def test_invalid_search_configuration_is_rejected(invalid):
     with pytest.raises(ValueError):
         SearchConfig(**invalid)

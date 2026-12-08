@@ -7,8 +7,8 @@ from math import exp, isfinite, log
 from random import Random
 
 from agents.neural import NeuralAgent, NeuralDecision
-from features.plans import plan_position
 from engine import ACTION_COUNT, ActorObservation, LegalMask, WorldState
+from features.plans import plan_position
 
 
 @dataclass(frozen=True)
@@ -22,7 +22,9 @@ class SearchConfig:
     turn_depth: int | None = None
     c_visit: float = 50.0
     c_scale: float = 1.0
-    plan_prior_weight: float = 0.0
+    plan_prior_weight: float = 0.0  # Deprecated static search-prior experiment.
+    auto_candidates: bool = False
+    determinization_pool: int = 0
 
     def __post_init__(self) -> None:
         if not isfinite(self.plan_prior_weight) or self.plan_prior_weight < 0:
@@ -35,8 +37,16 @@ class SearchConfig:
                 raise ValueError("search weights must be finite and nonnegative")
         if self.value_weight == 0:
             raise ValueError("value_weight must be positive")
+        if self.determinization_pool < 0:
+            raise ValueError("determinization_pool must be nonnegative")
         if self.q_norm not in ("none", "minmax"):
             raise ValueError("Q normalization must be none or minmax")
+
+    @property
+    def candidate_cap(self) -> int | None:
+        if self.candidates is None and self.auto_candidates:
+            return max(2, 2 * (self.simulations.bit_length() - 2))
+        return self.candidates
 
 
 @dataclass(frozen=True)
@@ -184,6 +194,7 @@ class _Root:
     prior: dict[int, float] = field(init=False)
     perturbed: dict[int, float] = field(init=False)
     history: _PublicHistory = field(default_factory=_PublicHistory, init=False)
+    worlds: list[WorldState] = field(default_factory=list, init=False)
     winner: int | None = None
     depth_sum: int = 0
     max_depth: int = 0
@@ -206,7 +217,7 @@ class _Root:
     def waves(self) -> Iterator[list[int]]:
         config = self.request.config
         remaining = config.simulations
-        width = min(config.candidates or len(self.edges), len(self.edges), remaining)
+        width = min(config.candidate_cap or len(self.edges), len(self.edges), remaining)
         while _minimum_budget(width) > remaining:
             width -= 1
         active = sorted(self.edges, key=lambda action: -self.perturbed[action])[:width]
@@ -229,10 +240,17 @@ class _Root:
     def simulate(self, action: int, frontier: dict[_Node, tuple[ActorObservation, LegalMask, float]]) -> _Path:
         request = self.request
         obs, config = request.observation, request.config
-        world = WorldState.sample(obs, request.rng)
         history = self.history
         edges = []
         edge = self.edges[action]
+        if config.determinization_pool:
+            # Equal-visit root comparisons use the same sequence of worlds.
+            slot = (edge.visits + edge.pending) % config.determinization_pool
+            if slot == len(self.worlds):
+                self.worlds.append(WorldState.sample(obs, request.rng))
+            world = self.worlds[slot].clone()
+        else:
+            world = WorldState.sample(obs, request.rng)
         while True:
             edges.append((world.active_player, edge))
             edge.pending += 1

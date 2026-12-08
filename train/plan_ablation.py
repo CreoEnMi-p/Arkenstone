@@ -30,7 +30,8 @@ def main():
     parser.add_argument("--simulations", type=int, default=8)
     parser.add_argument("--plan-cards", type=int, choices=range(3, 6), default=3)
     parser.add_argument("--plan-beam", type=int, default=3)
-    parser.add_argument("--plan-prior-weight", type=float, default=0.75)
+    parser.add_argument("--plan-prior-weight", type=float, default=0.75,
+                        help="Deprecated static search-prior experiment under comparison")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--optimizer-steps", type=int, default=16)
     parser.add_argument("--batch-size", type=int, default=64)

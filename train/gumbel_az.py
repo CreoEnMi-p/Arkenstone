@@ -26,6 +26,7 @@ from nn.encoding import TOKEN_COUNT
 from nn.models import PLAN_MODES, ModelConfig, Prediction, build_model
 from nn.native_inference import NativeEvaluator, measured
 from nn.plan_encoding import PLAN_FIRST
+from search.cli import add_search_tuning_args
 from search.endgame import private_finish_cards, solve_endgame
 from search.gumbel import SearchConfig, SearchRequest, gumbel_search_batch
 from search.gumbel_native import NativeSearchRequest, native_search_batch
@@ -331,7 +332,8 @@ def _parse(argv):
     parser.add_argument("--plan-mode", choices=PLAN_MODES, help="Extend an entity checkpoint with multicard plans")
     parser.add_argument("--plan-cards", type=int, choices=range(3, 6))
     parser.add_argument("--plan-beam", type=int)
-    parser.add_argument("--plan-prior-weight", type=float, default=0.0)
+    parser.add_argument("--plan-prior-weight", type=float, default=0.0,
+                        help="Deprecated static search-prior experiment")
     parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=False,
                         help="Overlap alternate native search waves with CUDA inference")
     parser.add_argument("--profile", action="store_true", help="Record native CPU and CUDA stage timings")
@@ -356,11 +358,10 @@ def _parse(argv):
     parser.add_argument("--deep-fraction", type=float, default=0.25)
     parser.add_argument("--fast-simulations", type=int)
     parser.add_argument("--deep-simulations", type=int)
-    parser.add_argument("--candidates", type=int)
+    add_search_tuning_args(parser)
     parser.add_argument("--search-depth", type=int, help="Legacy depth cap in micro-steps")
     parser.add_argument("--turn-depth", type=int, help="Depth cap in completed player turns")
     parser.add_argument("--c-visit", type=float, default=50.0)
-    parser.add_argument("--c-scale", type=float, default=1.0)
     parser.add_argument("--q-norm", choices=("none", "minmax"), default="none")
     parser.add_argument("--gumbel-scale", type=float, default=1.0)
     parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
@@ -403,7 +404,8 @@ def _parse(argv):
     try:
         search = SearchConfig(args.deep_simulations, args.search_depth, candidates=args.candidates,
                               gumbel_scale=args.gumbel_scale, q_norm=args.q_norm, turn_depth=args.turn_depth,
-                              c_visit=args.c_visit, c_scale=args.c_scale, plan_prior_weight=args.plan_prior_weight)
+                              c_visit=args.c_visit, c_scale=args.c_scale, plan_prior_weight=args.plan_prior_weight,
+                              auto_candidates=args.auto_candidates, determinization_pool=args.determinization_pool)
     except ValueError as error:
         parser.error(str(error))
     return parser, args, search
@@ -415,8 +417,9 @@ def _training_contract(args, catalog):
              "turn_depth", "c_visit", "c_scale", "q_norm")
     contract = {"catalog": sha256(repr(catalog).encode()).hexdigest(),
                 **{name: getattr(args, name) for name in names}}
-    if args.plan_prior_weight:
-        contract["plan_prior_weight"] = args.plan_prior_weight
+    for name in ("plan_prior_weight", "auto_candidates", "determinization_pool"):
+        if value := getattr(args, name):
+            contract[name] = value
     if args.reference_weight != 0.5:
         contract["reference_weight"] = args.reference_weight
     return contract

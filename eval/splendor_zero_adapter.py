@@ -13,6 +13,7 @@ from engine import Action, ActorObservation, Catalog, LegalMask, Phase, Rules, W
 from engine.actions import MARKET_SLOTS, MAX_NOBLES, TAKE_SETS
 from engine.catalog import COLORS
 from engine.catalog_cli import add_catalog_args, load_catalog
+from search.cli import add_search_tuning_args
 from engine.state import PlayerObservation, ReserveObservation
 
 # Splendor-Zero M1 observation and policy ABI.
@@ -191,7 +192,9 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=4242, help="First of the consecutive board seeds")
     parser.add_argument("--rng-seed", type=int, default=7816, help="Arena policy RNG and cluster bootstrap seed")
     parser.add_argument("--simulations", type=int, default=16, help="Use 0 for direct policy inference")
-    parser.add_argument("--plan-prior-weight", type=float, default=0.0)
+    add_search_tuning_args(parser)
+    parser.add_argument("--plan-prior-weight", type=float, default=0.0,
+                        help="Deprecated static search-prior experiment")
     parser.add_argument("--limit", type=int, default=400, help="External Arena's cutoff in completed turns")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--output", type=Path)
@@ -201,8 +204,9 @@ def main(argv=None):
         parser.error("invalid pair, search, turn limit or seed configuration")
     if (args.opponent == "neural") != (args.opponent_checkpoint is not None):
         parser.error("--opponent neural requires --opponent-checkpoint, and L1/L2 do not use checkpoints")
-    if args.simulations == 0 and args.plan_prior_weight:
-        parser.error("plan prior weight requires search")
+    if args.simulations == 0 and (args.plan_prior_weight or args.auto_candidates
+                                  or args.candidates is not None or args.determinization_pool or args.c_scale != 1.0):
+        parser.error("search tuning requires positive --simulations")
     args.standard_counts = True
     catalog, _ = load_catalog(args, parser)
 
@@ -214,7 +218,9 @@ def main(argv=None):
     torch.set_num_threads(1)
     try:
         engine, arena = _load_arena(args.splendor_zero)
-        config = SearchConfig(max(1, args.simulations), plan_prior_weight=args.plan_prior_weight)
+        config = SearchConfig(max(1, args.simulations), plan_prior_weight=args.plan_prior_weight,
+                              candidates=args.candidates, auto_candidates=args.auto_candidates, c_scale=args.c_scale,
+                              determinization_pool=args.determinization_pool)
         agent = NeuralAgent.from_checkpoint(args.checkpoint, device=args.device)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
@@ -241,7 +247,9 @@ def main(argv=None):
                                  limit=args.limit, rng_seed=args.rng_seed)
     result.update(rules="splendor-zero-v1", opponent=args.opponent, simulations=args.simulations,
                   opponent_simulations=opponent.sims, plan_prior_weight=args.plan_prior_weight,
-                  rng_seed=args.rng_seed, limit=args.limit)
+                  rng_seed=args.rng_seed, limit=args.limit,
+                  search_tuning={key: getattr(args, key) for key in
+                                 ("candidates", "auto_candidates", "c_scale", "determinization_pool")})
     payload = json.dumps(result, indent=2, allow_nan=False) + "\n"
     if args.output is None:
         print(payload, end="")

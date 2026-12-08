@@ -64,7 +64,8 @@ def native_search_batch(backend, positions, requests, agent, telemetry=None, *, 
     for position, request, (_, random_state, _) in zip(positions, requests, rng_states, strict=True):
         config = request.config
         settings = (config.simulations, config.depth, config.candidates, config.value_weight,
-                    config.gumbel_scale, config.q_norm == "minmax", config.turn_depth, config.c_visit, config.c_scale)
+                    config.gumbel_scale, config.q_norm == "minmax", config.turn_depth, config.c_visit,
+                    config.c_scale, config.auto_candidates, config.determinization_pool)
         jobs.append((position, request.mask.bits, request.policy.probabilities, request.policy.value,
                      random_state, settings))
     profile = backend.profile

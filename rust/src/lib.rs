@@ -583,7 +583,7 @@ impl SearchBatch {
 
 #[pymodule]
 fn _arkenstone_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add("API_VERSION", 2)?;
+    module.add("API_VERSION", 3)?;
     module.add_class::<NativeCatalog>()?;
     module.add_class::<NativeObservation>()?;
     module.add_class::<NativeWorld>()?;

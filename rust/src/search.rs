@@ -14,6 +14,8 @@ pub type ConfigWire = (
     Option<usize>,
     f64,
     f64,
+    bool,
+    usize,
 );
 
 #[derive(Clone, Copy)]
@@ -27,6 +29,8 @@ pub struct Config {
     turn_depth: Option<usize>,
     c_visit: f64,
     c_scale: f64,
+    auto_candidates: bool,
+    determinization_pool: usize,
 }
 
 impl TryFrom<ConfigWire> for Config {
@@ -43,6 +47,8 @@ impl TryFrom<ConfigWire> for Config {
             turn_depth,
             c_visit,
             c_scale,
+            auto_candidates,
+            determinization_pool,
         ) = wire;
         if simulations == 0
             || [depth, candidates, turn_depth]
@@ -69,6 +75,17 @@ impl TryFrom<ConfigWire> for Config {
             turn_depth,
             c_visit,
             c_scale,
+            auto_candidates,
+            determinization_pool,
+        })
+    }
+}
+
+impl Config {
+    fn candidate_cap(self) -> Option<usize> {
+        self.candidates.or_else(|| {
+            self.auto_candidates
+                .then(|| 2 * (self.simulations.ilog2() as usize).saturating_sub(1).max(1))
         })
     }
 }
@@ -251,6 +268,7 @@ pub struct Root {
     observation: Observation,
     rng: Random,
     config: Config,
+    worlds: Vec<World>,
     nodes: Vec<Node>,
     public: FxHashMap<PublicBranch, usize>,
     information_sets: FxHashMap<(usize, PrivateCards), usize>,
@@ -297,7 +315,7 @@ impl Root {
             })
             .collect();
         let mut width = config
-            .candidates
+            .candidate_cap()
             .unwrap_or(edges.len())
             .min(edges.len())
             .min(config.simulations);
@@ -316,6 +334,7 @@ impl Root {
             observation,
             rng,
             config,
+            worlds: Vec::new(),
             nodes: vec![root],
             public: FxHashMap::default(),
             information_sets: FxHashMap::default(),
@@ -379,7 +398,18 @@ impl Root {
     fn simulate(&mut self, index: usize, leaves: &mut Vec<Leaf>) -> Result<(), &'static str> {
         let profiling = self.profile_ns.is_some();
         let sampling = profiling.then(Instant::now);
-        let mut world = World::sample(&self.observation, &mut self.rng)?;
+        let mut world = if self.config.determinization_pool == 0 {
+            World::sample(&self.observation, &mut self.rng)?
+        } else {
+            // Equal-visit root comparisons use the same sequence of worlds.
+            let edge = &self.nodes[0].edges[index];
+            let slot = (edge.visits + edge.pending) % self.config.determinization_pool;
+            if slot == self.worlds.len() {
+                self.worlds
+                    .push(World::sample(&self.observation, &mut self.rng)?);
+            }
+            self.worlds[slot].clone()
+        };
         let mut timings = [0; 3];
         if let Some(start) = sampling {
             timings[0] += start.elapsed().as_nanos() as u64;
@@ -567,7 +597,10 @@ mod tests {
     }
 
     fn settings(sims: usize, scale: f64) -> Config {
-        Config::try_from((sims, None, None, 1.0, 0.0, false, None, 50.0, scale)).unwrap()
+        Config::try_from((
+            sims, None, None, 1.0, 0.0, false, None, 50.0, scale, false, 0,
+        ))
+        .unwrap()
     }
 
     fn finish_wave(root: &mut Root, leaves: &[Leaf], value: f32) {
@@ -653,6 +686,24 @@ mod tests {
                 assert_eq!((action, value), (winning, 1.0));
             } else {
                 assert_eq!(visits[winning], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn budget_cap_limits_root_width_unless_an_explicit_cap_is_set() {
+        let (world, _) = winning_purchase();
+        let mask = world.legal_mask();
+        let policy = [1.0 / mask.count_ones() as f64; ACTIONS];
+        for (simulations, cap) in [(16, 6), (128, 12)] {
+            let mut config = settings(simulations, 0.2);
+            config.auto_candidates = true;
+            assert_eq!(config.candidate_cap(), Some(cap));
+            for explicit in [None, Some(3)] {
+                config.candidates = explicit;
+                let root =
+                    Root::new(world.observation(0), mask, &policy, 0.0, random(), config).unwrap();
+                assert_eq!(root.active.len(), explicit.unwrap_or(cap));
             }
         }
     }

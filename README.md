@@ -65,7 +65,9 @@ python -m eval.quick_eval --agent-a hybrid --checkpoint-a results/mid-ea/best.pt
 
 混合代理的消融模式为 `system1`、`endgame`、`gated` 和 `always`。用 `--no-endgame` 单独关闭残局判定，`--gate-*` 参数配置触发阈值。先手算杀会检查对方最后一回合的合法得分上界，覆盖所有可能的市场补牌与暗留身份。后手准备通过保留牌在下一回合获胜时，弃置和贵族选择会重新验证剩余走法。预留和取宝石拦截考虑可见得分威胁与当前资源，取宝石只影响需要先拿筹码再购买的路线。
 
-Gumbel 搜索为每条路径从当前行动者观测独立采样，按实际行动者回传价值。根部用 Completed-Q 和访问相关缩放做等访问次数的顺序减半，预算充足时覆盖全部合法根动作。树默认展开到新叶或终局。评测可用 `--turn-depth` 限制完整玩家回合，或沿用 `--search-depth` 限制微步。评测支持 `--simulations`、`--candidates`、`--c-visit`、`--c-scale`，以及 `--q-norm minmax`。评测的 `--gumbel-scale` 默认 `0`，蒸馏默认 `1`。蒸馏损失中的价值权重用 `--value-loss-weight` 设置，默认 `0.5`。
+Gumbel 搜索默认从当前行动者观测为每次模拟独立采样，按实际行动者回传价值。根部用 Completed-Q 和访问相关缩放做等访问次数的顺序减半，默认在预算允许时覆盖全部合法根动作。树默认展开到新叶或终局。评测可用 `--turn-depth` 限制完整玩家回合，或用 `--search-depth` 限制微步。评测支持 `--c-visit` 和 `--q-norm minmax`。`--gumbel-scale` 在评测默认 `0`，蒸馏默认 `1`。蒸馏损失中的价值权重用 `--value-loss-weight` 设置，默认 `0.5`。
+
+自博弈、蒸馏和评测可用 `--auto-candidates` 按预算限制根搜索宽度，16 次模拟最多 6 个候选，128 次最多 12 个。`--candidates N` 优先于自动上限，候选仍受合法动作数和顺序减半预算约束。`--c-scale 0.2` 将同样访问次数下的 Q 缩放降为默认值 `1.0` 的五分之一。`--determinization-pool K` 在每次搜索内从行动者观测采样最多 K 个世界，根动作按相同顺序使用这些世界，每次模拟从副本开始。默认 `K=0`。三项可分别与原配置对局，见 [Issue #25 消融记录](docs/issue25-search-ablation.md)。
 
 评测报告记录两方的单步平均和 P95 决策耗时。对混合代理，`system2_trigger_rate` 统计执行残局判定或 Gumbel 搜索的微步比例，`endgame_trigger_rate`、`endgame_override_rate` 和 `gumbel_trigger_rate` 分别记录残局判定、残局改着和实际搜索。`game_telemetry` 保留逐局计数。
 
@@ -82,7 +84,7 @@ python -m pytest -q
 cargo test --manifest-path rust/Cargo.toml
 ```
 
-`train.gumbel_az` 和 `eval.quick_eval` 默认使用 `--backend auto`。扩展的 API 版本匹配时启用 Rust，缺少扩展或版本较旧时使用 Python。`--backend rust` 要求安装匹配版本，`--backend python` 固定使用参考实现。Rust 推进微步和搜索树，依观测进行决定化，通过 Rayon 批量编码，返回连续 NumPy 张量给 PyTorch。自博弈在 Greedy 或证胜求解需要时才解包 Python 观测。
+`train.gumbel_az` 和 `eval.quick_eval` 默认使用 `--backend auto`。扩展的 API 版本匹配时启用 Rust，缺少扩展或版本较旧时使用 Python。Issue #25 更新了搜索接口，已有安装需按上面的命令升级。`--backend rust` 要求安装匹配版本，`--backend python` 固定使用参考实现。Rust 推进微步和搜索树，依观测进行决定化，通过 Rayon 批量编码，返回连续 NumPy 张量给 PyTorch。自博弈在 Greedy 或证胜求解需要时才解包 Python 观测。
 
 冻结权重期间，样本独立的 CUDA BF16 eval 模型复用根和叶的 CUDA Graph 及固定页缓冲。BatchNorm 等模型使用 eager 推理。启用 `--double-buffer` 时，单个 GPU 调用方通过独立的 A/B 缓冲运行推理，Rust 在传输和前向期间准备另一组搜索。每局保留独立随机流、逐波回传和回放顺序。`--rust-threads` 配置 Rayon 工作线程，`--num-workers` 控制自博弈并发。`--profile` 在自博弈日志记录准备、编码、传输、前向和 Python 接口的阶段耗时，CPU 工作线程时间与墙钟时间采用不同字段。
 
@@ -114,14 +116,14 @@ Replay Ring 默认在内存中保留最近 50 万个位置。`--replay-mmap DIR`
 ## 多卡规划与计划引导搜索
 
 ```powershell
-python -m train.gumbel_az --backend python --checkpoint results/az/best.pt --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts --plan-mode attention --plan-cards 4 --plan-beam 6 --plan-prior-weight 0.75 --output-dir results/plan-az
+python -m train.gumbel_az --backend python --checkpoint results/az/best.pt --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts --plan-mode attention --plan-cards 4 --plan-beam 6 --output-dir results/plan-az
 python -m eval.quick_eval --backend python --cards local-data/cards.json --nobles local-data/nobles.json --standard-counts --agent-a hybrid --checkpoint-a results/plan-az/best.pt --agent-b hybrid --checkpoint-b results/az/best.pt --hybrid-mode always --plan-prior-weight-a 0.75 --simulations 16 --games 8 --output results/plan-arena.json
 python -m train.plan_ablation --checkpoint results/az/best.pt --cards local-data/cards.json --nobles local-data/nobles.json --output-dir results/plan-ablation
 ```
 
 - `--plan-mode` 支持 `off`、`features` 和 `attention`。从原 Entity-Attention 权重初始化时，新增残差分支从零起步，起始动作与价值输出一致。Plan-Attention 按购买顺序读取卡牌实体，并与玩家和其他场面实体联合做注意力。自博弈用与实际首步匹配的行训练计划价值，用 Gumbel 改进后的策略训练动作头。
 - 规划分别估计双方在静态已见牌面上的购牌序列，保留时间–得分 Pareto 前沿，并向网络提供至多六条代表路线。收集步骤按当前库存推进，购牌退还支付、累加折扣并结算贵族。规划用公开的牌堆计数推演盲留和所获黄金，并可购入行动者已知的暗留牌。每条路线有首步见证和资源需求。支付期间，对手规划排除已被绑定购买的市场牌。依赖公共牌的路线还计算移除关键牌后的有界重规划结果。重规划时间按同一得分目标比较，找不到同等收益时标为未知。
-- `--plan-prior-weight` 默认是 `0`。启用后，规划在根和内部节点调整先验，合法动作仍可参与候选竞争。翻牌、对手行动和终局回传由信息集搜索处理。带计划的自博弈使用 Python 搜索。配对评测使用 Rust 推进棋局时，带计划的策略组使用 Python 编码和搜索。
+- `--plan-prior-weight` 是已废弃的静态搜索先验实验项，默认是 `0`。显式启用后，规划在根和内部节点调整先验，合法动作仍可参与候选竞争。翻牌、对手行动和终局回传由信息集搜索处理。带计划的自博弈使用 Python 搜索。配对评测使用 Rust 推进棋局时，带计划的策略组使用 Python 编码和搜索。
 - 恢复自博弈时，模型规划配置由 checkpoint 恢复。计划先验权重沿用原运行的 CLI 值。规划行随经验一起写入 Replay Ring。固定预算的四组对照通过 `train.plan_ablation` 运行，输出独立评测种子、换座逐局成绩和搜索深度。参见 [Issue #14 实验记录](docs/issue14-plan-ablation.md)。
 
 ## Splendor-Zero 配对竞技场

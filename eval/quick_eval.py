@@ -21,6 +21,7 @@ from engine.catalog_cli import add_catalog_args, load_catalog
 from engine.native import NativeBackend, add_backend_arg, load_native
 from eval.batch import choose_batch
 from features.entities import extract_features
+from search.cli import add_search_tuning_args
 
 MAX_STEPS_PER_GAME = 2048
 AgentFactory = Callable[[int], Agent]
@@ -211,7 +212,8 @@ def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace
         search = SearchConfig(args.simulations, args.search_depth, candidates=args.candidates,
                               turn_depth=args.turn_depth, value_weight=args.value_weight,
                               gumbel_scale=args.gumbel_scale, q_norm=args.q_norm,
-                              c_visit=args.c_visit, c_scale=args.c_scale, plan_prior_weight=plan_weight)
+                              c_visit=args.c_visit, c_scale=args.c_scale, plan_prior_weight=plan_weight,
+                              auto_candidates=args.auto_candidates, determinization_pool=args.determinization_pool)
         gate = GateConfig(args.gate_entropy, args.gate_confidence, args.gate_threat_score,
                           args.gate_threat_probability, args.gate_disagreement)
         return lambda seed: HybridAgent(NeuralAgent(model, temperature=args.temperature, seed=seed, amp=args.amp), seed=seed,
@@ -243,11 +245,11 @@ def main() -> None:
     parser.add_argument("--simulations", type=int, default=16)
     parser.add_argument("--search-depth", type=int, help="Legacy depth cap in micro-steps")
     parser.add_argument("--turn-depth", type=int, help="Depth cap in completed player turns")
-    parser.add_argument("--candidates", type=int, help="Root width cap (default: all affordable by the budget)")
     parser.add_argument("--c-visit", type=float, default=50.0)
-    parser.add_argument("--c-scale", type=float, default=1.0)
-    parser.add_argument("--plan-prior-weight-a", type=float, default=0.0)
-    parser.add_argument("--plan-prior-weight-b", type=float, default=0.0)
+    add_search_tuning_args(parser)
+    for seat in ("a", "b"):
+        parser.add_argument(f"--plan-prior-weight-{seat}", type=float, default=0.0,
+                            help="Deprecated static search-prior experiment")
     parser.add_argument("--gumbel-scale", type=float, default=0.0)
     parser.add_argument("--value-weight", type=float, default=1.0)
     parser.add_argument("--q-norm", choices=("none", "minmax"), default="none")
@@ -289,6 +291,9 @@ def main() -> None:
     report["backend"] = "rust" if backend is not None else "python"
     report["parallel_games"] = args.parallel_games
     report["plan_prior_weights"] = [args.plan_prior_weight_a, args.plan_prior_weight_b]
+    if "hybrid" in (args.agent_a, args.agent_b):
+        report["search_tuning"] = {key: getattr(args, key) for key in
+                                   ("candidates", "auto_candidates", "c_scale", "determinization_pool")}
     if args.feature_samples:
         report.update(benchmark_features(catalog, args.seed, args.feature_samples, backend))
     payload = json.dumps(report, indent=2) + "\n"

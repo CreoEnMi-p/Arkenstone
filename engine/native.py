@@ -8,7 +8,7 @@ from .actions import LegalMask
 from .state import ActorObservation, Payment, Phase, PlayerObservation, ReserveObservation, Rules
 
 BACKENDS = ("auto", "rust", "python")
-NATIVE_API_VERSION = 2
+NATIVE_API_VERSION = 3
 _PHASES = tuple(Phase)
 _PHASE_INDEX = {phase: index for index, phase in enumerate(_PHASES)}
 

@@ -142,7 +142,8 @@ def test_native_500_features_and_conditional_samples(native, catalogs):
         np.testing.assert_array_equal(legal, torch.stack([row[1] for row in python_rows]).numpy())
 
 
-def test_native_search_matches_python_batches_and_ignores_real_hidden_assignments(native, catalog):
+@pytest.mark.parametrize("pool", [0, 8])
+def test_native_search_matches_python_batches_and_ignores_real_hidden_assignments(native, catalog, pool):
     torch = pytest.importorskip("torch")
     from dataclasses import replace
     from agents.neural import NeuralAgent
@@ -165,7 +166,9 @@ def test_native_search_matches_python_batches_and_ignores_real_hidden_assignment
     assert obs == changed.get_observation(world.active_player)
     mask = world.legal_mask()
     assert mask == changed.legal_mask()
-    config = SearchConfig(131, gumbel_scale=1.0, q_norm="minmax", turn_depth=2)
+    config = SearchConfig(131, gumbel_scale=1.0, q_norm="minmax", turn_depth=2,
+                          auto_candidates=bool(pool), c_scale=0.2 if pool else 1.0,
+                          determinization_pool=pool)
     requests = [
         SearchRequest(obs, mask, neural.decide(obs, mask), Random(43), config),
         SearchRequest(changed.get_observation(world.active_player), mask, neural.decide(obs, mask), Random(43),
@@ -193,6 +196,9 @@ def test_native_search_matches_python_batches_and_ignores_real_hidden_assignment
         assert (result.action, result.visits, result.max_depth, result.mean_depth) == (
             reference.action, reference.visits, reference.max_depth, reference.mean_depth,
         )
+        assert mask[result.action] and sum(result.visits) == native_request.config.simulations
+        assert all(result.probabilities[a] == result.visits[a] == 0
+                   for a in range(len(result.visits)) if not mask[a])
         assert result.probabilities == pytest.approx(reference.probabilities, abs=1e-5)
         assert result.value == pytest.approx(reference.value, abs=1e-6)
         assert native_request.rng.getstate() == python_request.rng.getstate()
