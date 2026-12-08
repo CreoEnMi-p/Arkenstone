@@ -15,6 +15,7 @@ from agents.neural import NeuralAgent
 from engine.catalog_cli import load_catalog
 from nn.checkpoints import load_checkpoint, save_checkpoint
 from nn.models import Prediction
+from search.cli import add_search_tuning_args
 from search.gumbel import SearchConfig
 
 from .common import add_runtime_args, argument_metadata, auxiliary_losses, configure_runtime, write_json
@@ -22,12 +23,10 @@ from .data import Batch, Frame
 from .parallel import GameSpec, ParallelGames, Request, batch_inputs
 
 
-def _collect(catalog, model, args):
+def _collect(catalog, model, args, search):
     rng = Random(args.seed)
     specs = [GameSpec(index, rng.getrandbits(64), index % 2, "teacher", rng.getrandbits(64), rng.getrandbits(64))
              for index in range(args.games)]
-    search = SearchConfig(args.simulations, args.search_depth, value_weight=args.value_weight,
-                          gumbel_scale=args.gumbel_scale, q_norm=args.q_norm)
     teachers = {(spec.index, seat): HybridAgent(
         NeuralAgent(model, temperature=1, seed=seed, amp=args.amp),
         seed=seed, mode=args.teacher_mode, endgame=args.endgame, search=search,
@@ -103,6 +102,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--simulations", type=int)
     parser.add_argument("--search-depth", type=int)
+    add_search_tuning_args(parser)
     parser.add_argument("--gumbel-scale", type=float, default=1.0)
     parser.add_argument("--value-weight", type=float, default=1.0)
     parser.add_argument("--q-norm", choices=("none", "minmax"), default="none")
@@ -123,13 +123,20 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("training and search counts must be positive")
     if not 0 <= args.search_value_weight <= 1:
         parser.error("search-value-weight must be in [0, 1]")
+    try:
+        search = SearchConfig(args.simulations, args.search_depth, value_weight=args.value_weight,
+                              gumbel_scale=args.gumbel_scale, q_norm=args.q_norm, c_scale=args.c_scale,
+                              candidates=args.candidates, auto_candidates=args.auto_candidates,
+                              determinization_pool=args.determinization_pool)
+    except ValueError as error:
+        parser.error(str(error))
     device = configure_runtime(args, parser)
     catalog, source = load_catalog(args, parser)
     teacher, _ = load_checkpoint(args.checkpoint, device)
     if teacher.config.architecture != "entity_attention":
         parser.error("distillation requires an Entity-Attention checkpoint")
     student = deepcopy(teacher).train()
-    data, priors, targets, collection = _collect(catalog, teacher, args)
+    data, priors, targets, collection = _collect(catalog, teacher, args, search)
     optimizer = torch.optim.AdamW(student.parameters(), lr=args.lr)
     metadata = argument_metadata(args, source, device)
     history = []
