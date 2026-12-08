@@ -15,11 +15,11 @@ python -m pip install --upgrade ./rust
 $cards = @('--cards','local-data/cards.json','--nobles','local-data/nobles.json','--standard-counts')
 python -m train.gumbel_az @cards --backend rust --device cuda --amp `
   --checkpoint results/run/best.pt --pool-slots 256 --games-per-wave 512 `
-  --wave-samples 8 --compile --output-dir results/issue23/train
+  --compile --output-dir results/issue23/train
 python -m nn.export_onnx results/run/best.pt results/model.onnx @cards --verify `
   --int8 results/model-int8.onnx
 python -m eval.quick_eval @cards --backend rust --device cpu --agent-a onnx `
-  --checkpoint-a results/model.onnx --agent-b greedy --wave-samples 8 --simulations 128
+  --checkpoint-a results/model.onnx --agent-b greedy --simulations 128
 ```
 
 ONNX 直接读取 #26 的策略和价值双输出图。带搜索时根和叶都由 ONNX Runtime CPU 计算。设置 `--simulations 0` 可单独使用策略头。旧导出默认启用物理特征，可以用 `--no-onnx-physics` 覆盖。FP32 图和静态 INT8 图分别保存，INT8 需用代表性局面校准。
@@ -51,6 +51,51 @@ Windows 编译测试使用 Triton Windows 3.7.1.post27、MSVC Developer PowerShe
 | 128 槽，单波 8 次，eager | 338.3 | 14406 | 345.7 | 237.7 | 0.0% | 70 | 1.31 |
 | 256 槽，单波 8 次，eager | 317.6 | 13521 | 324.4 | 239.0 | 0.0% | 70 | 1.35 |
 | 128 槽，单波 8 次，compile | 1525.8 | 64990 | 1565.3 | 236.7 | 5.6% | 90 | 1.22 |
+| 256 槽，单波 1 次，compile | 1180.8 | 50935 | 1213.4 | 209.5 | 16.4% | 66 | 1.16 |
 | 256 槽，单波 8 次，compile | 1581.6 | 67370 | 1622.6 | 243.5 | 2.5% | 66 | 1.16 |
 
-256 槽编译组是同步组的约 6.7 倍位置吞吐。该对照同时改变调度、回放和推理实现。编译与 eager 的同槽对照保持对应的游戏种子、预算和网络权重。
+256 槽编译组保留单波 1 次时，位置吞吐为同步组的约 5.0 倍。单波 8 次的实验组约为 6.7 倍。该对照同时改变调度、回放和推理实现。编译与 eager 的同槽对照保持对应的游戏种子、预算和网络权重。
+
+## 单局决策耗时
+
+每组用固定盘面换座，共 8 局。搜索预算为 128，对手为 Greedy。CUDA PyTorch 使用 BF16，CPU 使用各自导出的精度。均值和 P95 只统计搜索方的策略决策耗时。
+
+| 模式 | 预热对局 | 平均 ms | P95 ms |
+| --- | ---: | ---: | ---: |
+| CUDA，单波 1 次，Graph | 0 | 43.82 | 64.79 |
+| CUDA，单波 8 次，Graph | 0 | 18.30 | 14.28 |
+| CUDA，单波 8 次，compile 冷启动 | 0 | 290.77 | 22.15 |
+| CUDA，单波 8 次，compile 预热 | 2 | 16.91 | 19.98 |
+| CPU，单波 8 次，PyTorch | 2 | 281.88 | 306.08 |
+| CPU，单波 8 次，ONNX FP32 | 0 | 194.08 | 247.48 |
+| CPU，单波 8 次，ONNX INT8 | 0 | 140.81 | 175.34 |
+
+定长编译的首次编译成本集中在少数调用，因此冷启动均值会超过 P95。CPU ONNX FP32 在这个预算下比 CPU PyTorch 快。静态 INT8 再降低 CPU 延迟，同时出现上表记录的选着误差。
+
+## 万局连续压测
+
+256 槽、单波 8 次、CUDA 编译和 16/128 混合预算。测量种子为 `239905`，先预热 256 局。正式运行完成 **10,000 局**，0 截断，585,465 个位置，25,254,512 次模拟，用时 426.97 秒。真实世界每一步都执行库存校验，10,000 局均通过。进程正常退出。
+
+首个到第九个千局检查点的工作集变化为 1.21 MiB。进程工作集峰值 1.18 GiB，CUDA 预留峰值 66 MiB，各千局检查点一直保持该显存值。有效叶批均值 249.4，填充比 0.074%。
+
+## 配对 SPRT
+
+锁定同一个 checkpoint，两组都用 CUDA BF16 编译推理和 128 次模拟。实验组单波 8 次，对照组单波 1 次。使用独立种子 `230511` 生成 512 个盘面，每个交换座次。实验组 472 胜、548 负、4 和，得分率 46.29%。检验端点为 −5 Elo 和 0 Elo，α=β=0.05，阈值为 ±2.996。累计 LLR 为 -0.466，未越界。该样本没有通过无损门槛，波次压缩继续显式启用。
+
+该结论适用于固定权重下的波次调度。训练后权重和静态 INT8 的棋力仍待配对实测。
+
+```powershell
+python -m train.benchmark_continuous @cards --checkpoint results/run/best.pt `
+  --device cuda --amp --seed 239905 --games 10000 --warmup-games 256 `
+  --pool-slots 256 --wave-samples 8 --auto-candidates --compile --output-dir results/issue23/stress
+python -m eval.search_ablation @cards --checkpoint results/run/best.pt `
+  --backend rust --device cuda --amp --arm wave_compaction --wave-samples 8 `
+  --simulations 128 --seed 230511 --pairs 512 --batch-pairs 32 --parallel-games 64 `
+  --compile --output-dir results/issue23/sprt
+```
+
+## 全量回归
+
+当前代码快照 `108fd8c` 重新编译 Rust 0.3.3 release 扩展后执行全量 pytest。共 144 项通过，0 失败、0 错误、0 跳过。覆盖 CUDA BF16、标准卡表和真实 Splendor-Zero 集成。Cargo fmt、Clippy 和 8 项 Rust 单测均通过。连续池通过 CUDA 编译模式的两波训练烟测，累计 16 局、16 次优化器更新。
+
+#27 并行分支 `7ff4675` 与本分支试合并时，`nn/models.py`、`train/gumbel_az.py` 和 `train/replay.py` 有共享文件冲突。连续回放线格式目前提供 #23 继承的训练列。
