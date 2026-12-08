@@ -50,15 +50,15 @@ def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False, 
     for key, group in groups.items():
         scorer = group[0][1]
         rows = [cases[index] for index, _ in group]
-        python = backend is None or scorer.model.config.plan is not None or any(
-            isinstance(policy, HybridAgent) and policy.search.plan_prior_weight for policy, *_ in rows
-        )
+        config = scorer.model.config
+        guided = any(isinstance(policy, HybridAgent) and policy.search.plan_prior_weight for policy, *_ in rows)
+        python = backend is None or config.plan is not None or guided
         if python:
             inputs = [(observation(obs, position), mask) for _, obs, mask, position in rows]
             prediction = scorer.predict_observations(inputs)
         else:
             tokens, masks = backend.encode([position for *_, position in rows],
-                                            [mask for _, _, mask, _ in rows], scorer.model.config.physics_enabled)
+                                            [mask for _, _, mask, _ in rows], config.physics_enabled, color_entities=config.color_entities)
             if key not in evaluators:
                 evaluators[key] = NativeEvaluator(scorer)
             if all(neural.temperature == 0 for _, neural in group):

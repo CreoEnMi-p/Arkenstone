@@ -184,6 +184,8 @@ def _matchups(catalog: Catalog, model: ActorCritic, historical: ActorCritic, arg
 def _optimizer_model(args, device: torch.device, parser: argparse.ArgumentParser) -> ActorCritic:
     if args.from_scratch:
         return build_model(model_config(args)).to(device)
+    if args.preset is not None:
+        parser.error("--preset applies when starting from scratch")
     model, _ = load_checkpoint(args.checkpoint, device)
     requested = {"architecture": args.arch, "use_domain_physics": args.domain_physics, "hidden": args.hidden,
                  "d_model": args.d_model, "n_layers": args.n_layers, "n_heads": args.n_heads}
@@ -249,7 +251,8 @@ def main(argv: list[str] | None = None) -> None:
     catalog, source = load_catalog(args, parser)
     model = _optimizer_model(args, device, parser)
     pool = ParallelGames(catalog, min(args.num_workers, args.games_per_update),
-                         physics=model.config.physics_enabled, plan=model.config.plan)
+                         physics=model.config.physics_enabled, plan=model.config.plan,
+                         color_entities=model.config.color_entities)
     with (pool if args.num_workers > 1 else nullcontext()) as parallel:
         _train(model, catalog, source, device, args, parallel)
 

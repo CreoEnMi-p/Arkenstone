@@ -55,7 +55,8 @@ def model_metrics(sample, device: torch.device, forwards: int, amp: bool) -> dic
     for architecture in ARCHITECTURES:
         config = ModelConfig(architecture)
         model = build_model(config).eval().to(device)
-        tokens, legal = encode_observation(*sample, use_domain_physics=config.physics_enabled)
+        tokens, legal = encode_observation(*sample, use_domain_physics=config.physics_enabled,
+                                           color_entities=config.color_entities)
         inputs = (tokens.unsqueeze(0).to(device), legal.unsqueeze(0).to(device))
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
             for _ in range(20):

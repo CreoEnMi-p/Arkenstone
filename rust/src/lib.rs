@@ -458,18 +458,24 @@ type BatchArrays<'py> = (Bound<'py, PyArray3<f32>>, Bound<'py, PyArray2<bool>>);
 type EncodedBatch = (Array3<f32>, Array2<bool>);
 type EncodingRow<'a> = (&'a Observation, Mask);
 
-fn encode_rows(rows: &[EncodingRow<'_>], physics: bool) -> EncodedBatch {
+fn encode_rows(rows: &[EncodingRow<'_>], physics: bool, color_entities: bool) -> EncodedBatch {
     let count = rows.len();
-    let mut tokens = vec![0.0; count * encoding::CELLS];
+    let token_rows = if color_entities {
+        encoding::COLOR_ROWS
+    } else {
+        encoding::ROWS
+    };
+    let cells = token_rows * encoding::WIDTH;
+    let mut tokens = vec![0.0; count * cells];
     let mut masks = vec![false; count * ACTIONS];
     if count >= 4 {
         pool().install(|| {
             tokens
-                .par_chunks_mut(encoding::CELLS)
+                .par_chunks_mut(cells)
                 .zip(masks.par_chunks_mut(ACTIONS))
                 .zip(rows.par_iter())
                 .for_each(|((tokens, masks), &(obs, mask))| {
-                    encoding::encode(obs, mask, physics, tokens, masks);
+                    encoding::encode(obs, mask, physics, color_entities, tokens, masks);
                 })
         });
     } else {
@@ -478,13 +484,14 @@ fn encode_rows(rows: &[EncodingRow<'_>], physics: bool) -> EncodedBatch {
                 obs,
                 mask,
                 physics,
-                &mut tokens[row * encoding::CELLS..][..encoding::CELLS],
+                color_entities,
+                &mut tokens[row * cells..][..cells],
                 &mut masks[row * ACTIONS..][..ACTIONS],
             );
         }
     }
     (
-        Array3::from_shape_vec((count, encoding::ROWS, encoding::WIDTH), tokens).unwrap(),
+        Array3::from_shape_vec((count, token_rows, encoding::WIDTH), tokens).unwrap(),
         Array2::from_shape_vec((count, ACTIONS), masks).unwrap(),
     )
 }
@@ -494,10 +501,12 @@ fn arrays<'py>(py: Python<'py>, arrays: EncodedBatch) -> BatchArrays<'py> {
 }
 
 #[pyfunction]
+#[pyo3(signature = (positions, physics, color_entities=false))]
 fn encode_batch<'py>(
     py: Python<'py>,
     positions: Vec<(Py<NativeObservation>, Mask)>,
     physics: bool,
+    color_entities: bool,
 ) -> PyResult<BatchArrays<'py>> {
     let rows: Vec<_> = positions
         .iter()
@@ -513,7 +522,10 @@ fn encode_batch<'py>(
             "encoding requires active observations with nonempty legal masks",
         ));
     }
-    Ok(arrays(py, py.allow_threads(|| encode_rows(&rows, physics))))
+    Ok(arrays(
+        py,
+        py.allow_threads(|| encode_rows(&rows, physics, color_entities)),
+    ))
 }
 
 #[derive(FromPyObject)]
@@ -536,6 +548,7 @@ struct SearchBatch {
     roots: Vec<Root>,
     leaves: Vec<Vec<Leaf>>,
     physics: bool,
+    color_entities: bool,
     encoding_ns: Option<u64>,
 }
 
@@ -563,7 +576,7 @@ impl SearchBatch {
                 .collect();
             if !rows.is_empty() {
                 let start = self.encoding_ns.is_some().then(Instant::now);
-                let output = encode_rows(&rows, self.physics);
+                let output = encode_rows(&rows, self.physics, self.color_entities);
                 if let (Some(start), Some(total)) = (start, &mut self.encoding_ns) {
                     *total += start.elapsed().as_nanos() as u64;
                 }
@@ -593,8 +606,13 @@ impl SearchBatch {
 #[pymethods]
 impl SearchBatch {
     #[new]
-    #[pyo3(signature = (requests, physics, profiling=false))]
-    fn new(requests: Vec<SearchWire>, physics: bool, profiling: bool) -> PyResult<Self> {
+    #[pyo3(signature = (requests, physics, profiling=false, color_entities=false))]
+    fn new(
+        requests: Vec<SearchWire>,
+        physics: bool,
+        profiling: bool,
+        color_entities: bool,
+    ) -> PyResult<Self> {
         let mut roots = Vec::with_capacity(requests.len());
         for (obs, mask, policy, value, random_state, config) in requests {
             let obs = obs.get().0.clone();
@@ -615,6 +633,7 @@ impl SearchBatch {
             roots,
             leaves: Vec::new(),
             physics,
+            color_entities,
             encoding_ns: profiling.then_some(0),
         })
     }
@@ -671,6 +690,7 @@ impl SearchBatch {
 #[pymodule]
 fn _arkenstone_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("API_VERSION", 3)?;
+    module.add("COLOR_ENCODING_VERSION", 1)?;
     module.add_class::<NativeCatalog>()?;
     module.add_class::<NativeObservation>()?;
     module.add_class::<NativeWorld>()?;

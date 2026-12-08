@@ -8,17 +8,20 @@ from torch import nn
 from torch.nn import functional as F
 
 from engine import ACTION_COUNT, Action
+from engine.actions import TAKE_SETS
+from engine.catalog import COLOR_COUNT
 from features.plans import MAX_PLAN_CARDS, PLANS_PER_PLAYER, PlanConfig
 
 from .plan_encoding import PLAN_CARDS, PLAN_FEATURES, PLAN_FEATURE_WIDTH, PLAN_FIRST
 
 from .encoding import (
     BANK_SLOT, NOBLE_START, OPP_RESERVE_START, PHYSICS_WIDTH, PLAYER_START, RAW_WIDTH,
-    SELF_RESERVE_START, TOKEN_COUNT, TOKEN_KINDS,
+    SELF_RESERVE_START, TOKEN_COUNT, TOKEN_KINDS, COLOR_START, COLOR_TOKEN_COUNT, COLOR_TOKEN_KINDS,
 )
 
 HORIZONS = (1, 2, 3, 5, 8)
-ARCHITECTURES = ("mlp", "entity_attention")
+ARCHITECTURES = ("mlp", "entity_attention", "color_attention")
+COLOR_PRESETS = {"compact": (128, 4), "expanded": (192, 5)}
 PLAN_MODES = ("off", "features", "attention")
 
 
@@ -28,7 +31,7 @@ class ModelConfig:
     use_domain_physics: bool = True
     hidden: int = 512
     d_model: int = 128
-    n_layers: int = 3
+    n_layers: int | None = None
     n_heads: int = 4
     plan_mode: str = "off"
     plan_cards: int = 4
@@ -37,10 +40,12 @@ class ModelConfig:
     def __post_init__(self) -> None:
         if self.architecture not in ARCHITECTURES:
             raise ValueError(f"unknown architecture: {self.architecture}")
+        if self.n_layers is None:
+            object.__setattr__(self, "n_layers", COLOR_PRESETS["compact"][1] if self.color_entities else 3)
         if min(self.hidden, self.d_model, self.n_layers, self.n_heads) < 1 or self.d_model % self.n_heads:
             raise ValueError("model dimensions must be positive and d_model divisible by n_heads")
-        if self.plan_mode not in PLAN_MODES or (self.plan_mode != "off" and self.architecture != "entity_attention"):
-            raise ValueError("plan features require entity_attention and a valid plan mode")
+        if self.plan_mode not in PLAN_MODES or (self.plan_mode != "off" and self.architecture == "mlp"):
+            raise ValueError("plan features require an entity architecture and a valid plan mode")
         PlanConfig(self.plan_cards, self.plan_beam)
 
     @property
@@ -53,7 +58,15 @@ class ModelConfig:
 
     @property
     def physics_enabled(self) -> bool:
-        return self.architecture == "entity_attention" and self.use_domain_physics
+        return self.architecture != "mlp" and self.use_domain_physics
+
+    @property
+    def color_entities(self) -> bool:
+        return self.architecture == "color_attention"
+
+    @property
+    def entity_rows(self) -> int:
+        return COLOR_TOKEN_COUNT if self.color_entities else TOKEN_COUNT
 
 
 class Prediction(NamedTuple):
@@ -119,6 +132,62 @@ class AttentionBlock(nn.Module):
         return tokens + self.ff(self.ff_norm(tokens))
 
 
+def _rms_norm(x: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
+    if torch.onnx.is_in_onnx_export():
+        result = x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + 1e-6)
+        return result if weight is None else result * weight
+    weight = None if weight is None else weight.to(x.dtype)
+    return F.rms_norm(x, (x.shape[-1],), weight, 1e-6).to(x.dtype)
+
+
+class ModernAttentionBlock(nn.Module):
+    def __init__(self, width: int, heads: int) -> None:
+        super().__init__()
+        self.heads = heads
+        self.head_dim = width // heads
+        self.attn_scale = nn.Parameter(torch.ones(width))
+        self.ff_scale = nn.Parameter(torch.ones(width))
+        self.qkv = nn.Linear(width, 3 * width)
+        self.attn_output = nn.Linear(width, width)
+        # Round the gated FFN down to a tensor-core multiple to fit the compact budget.
+        inner = max(32, (8 * width // 96) * 32)
+        self.ff_input = nn.Linear(width, 2 * inner)
+        self.ff_output = nn.Linear(inner, width)
+
+    def forward(self, tokens: torch.Tensor, present: torch.Tensor) -> torch.Tensor:
+        batch, count, width = tokens.shape
+        qkv = self.qkv(_rms_norm(tokens, self.attn_scale)).reshape(batch, count, 3, self.heads, self.head_dim)
+        qkv = qkv.permute(2, 0, 3, 1, 4)
+        query, key = _rms_norm(qkv[:2]).unbind(0)
+        attention = F.scaled_dot_product_attention(query, key, qkv[2], attn_mask=present[:, None, None, :])
+        tokens = tokens + self.attn_output(attention.transpose(1, 2).reshape(batch, count, width))
+        gate, hidden = self.ff_input(_rms_norm(tokens, self.ff_scale)).chunk(2, dim=-1)
+        return tokens + self.ff_output(F.silu(gate) * hidden)
+
+
+class ColorPolicy(nn.Module):
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.register_buffer("take_members", torch.tensor(
+            [[float(color in group) for color in range(COLOR_COUNT)] for group in TAKE_SETS]
+        ), persistent=False)
+        self.single = nn.Linear(width, 3)
+        self.take_sum = nn.Linear(width, width)
+        self.pair_features = nn.Linear(width, width, bias=False)
+        self.take_out = nn.Linear(width, 1)
+        self.take_bias = nn.Linear(width, 1)
+
+    def forward(self, colors: torch.Tensor, context: torch.Tensor):
+        double, discard, use_gold = self.single(colors).unbind(dim=-1)
+        members = self.take_members.to(colors.dtype)
+        summed = members @ colors
+        pairs = self.pair_features(colors)
+        # For each feature, half the difference gives the sum over unordered pairs.
+        interaction = ((members @ pairs).square() - members @ pairs.square()) * 0.5
+        distinct = self.take_out(F.silu(self.take_sum(summed) + interaction)).squeeze(-1)
+        return distinct + self.take_bias(context), double, discard, use_gold
+
+
 def _zero_projection(inputs: int, outputs: int) -> nn.Linear:
     projection = nn.Linear(inputs, outputs)
     nn.init.zeros_(projection.weight)
@@ -134,7 +203,8 @@ class PlanEncoder(nn.Module):
         self.context = _zero_projection(2 * width, width)
         self.value = nn.Linear(width, 1)
         self.policy = _zero_projection(width, 1)
-        self.attention = AttentionBlock(width, config.n_heads) if config.plan_mode == "attention" else None
+        block = ModernAttentionBlock if config.color_entities else AttentionBlock
+        self.attention = block(width, config.n_heads) if config.plan_mode == "attention" else None
         if self.attention is not None:
             self.order = nn.Linear(MAX_PLAN_CARDS * width, width)
             self.entity_delta = _zero_projection(width, width)
@@ -171,15 +241,21 @@ class EntityAttentionActorCritic(nn.Module):
         width = config.d_model
         self.input_width = RAW_WIDTH + (PHYSICS_WIDTH if config.use_domain_physics else 0)
         self.input_projection = nn.Linear(self.input_width, width)
-        self.type_embedding = nn.Embedding(max(TOKEN_KINDS) + 1, width)
-        self.register_buffer("token_kinds", torch.tensor(TOKEN_KINDS), persistent=False)
-        self.blocks = nn.ModuleList(AttentionBlock(width, config.n_heads) for _ in range(config.n_layers))
-        self.norm = nn.LayerNorm(width)
+        kinds = COLOR_TOKEN_KINDS if config.color_entities else TOKEN_KINDS
+        block = ModernAttentionBlock if config.color_entities else AttentionBlock
+        self.type_embedding = nn.Embedding(max(kinds) + 1, width)
+        self.register_buffer("token_kinds", torch.tensor(kinds), persistent=False)
+        self.blocks = nn.ModuleList(block(width, config.n_heads) for _ in range(config.n_layers))
+        self.norm = nn.RMSNorm(width, eps=1e-6) if config.color_entities else nn.LayerNorm(width)
         self.context = nn.Sequential(nn.Linear(3 * width, width), nn.GELU())
         self.market_policy = nn.Linear(width, 2)
         self.reserved_policy = nn.Linear(width, 1)
         self.noble_policy = nn.Linear(width, 1)
-        self.global_counts = (Action.BUY_MARKET, Action.CHOOSE_NOBLE - Action.RESERVE_DECK, ACTION_COUNT - Action.USE_GOLD)
+        self.color_policy = ColorPolicy(width) if config.color_entities else None
+        self.global_counts = (
+            (Action.DISCARD - Action.RESERVE_DECK, 1, 1) if config.color_entities else
+            (Action.BUY_MARKET, Action.CHOOSE_NOBLE - Action.RESERVE_DECK, ACTION_COUNT - Action.USE_GOLD)
+        )
         self.global_policy = nn.Linear(width, sum(self.global_counts))
         self.outcomes = OutcomeHeads(width)
         self.plans = PlanEncoder(config) if config.plan is not None else None
@@ -188,25 +264,33 @@ class EntityAttentionActorCritic(nn.Module):
         return self.forward_with_plans(tokens, legal_mask)[0]
 
     def forward_with_plans(self, tokens: torch.Tensor, legal_mask: torch.Tensor):
-        plan_tokens = tokens[:, TOKEN_COUNT:]
-        tokens = tokens[:, :TOKEN_COUNT]
+        plan_tokens = tokens[:, self.config.entity_rows:]
+        tokens = tokens[:, :self.config.entity_rows]
         present = tokens[..., 0].bool()
         embedded = self.input_projection(tokens[..., :self.input_width])
         encoded = embedded + self.type_embedding(self.token_kinds).to(embedded.dtype)
         for block in self.blocks:
             encoded = block(encoded, present)
-        encoded = self.norm(encoded)
+        encoded = _rms_norm(encoded, self.norm.weight) if self.config.color_entities else self.norm(encoded)
         mean = (encoded * present.unsqueeze(-1)).sum(dim=1) / present.sum(dim=1, keepdim=True)
         context = self.context(torch.cat((encoded[:, BANK_SLOT], encoded[:, PLAYER_START], mean), dim=-1))
         plan_values = None
         if self.plans is not None:
             encoded, delta, action_bias, plan_values = self.plans(plan_tokens, encoded, present)
             context = context + delta
-        global_start, global_middle, global_end = self.global_policy(context).split(self.global_counts, dim=-1)
+        global_moves = self.global_policy(context).split(self.global_counts, dim=-1)
         market = self.market_policy(encoded[:, :SELF_RESERVE_START])
         reserved = self.reserved_policy(encoded[:, SELF_RESERVE_START:OPP_RESERVE_START]).squeeze(-1)
         nobles = self.noble_policy(encoded[:, NOBLE_START:PLAYER_START]).squeeze(-1)
-        logits = torch.cat((global_start, market[..., 0], reserved, market[..., 1], global_middle, nobles, global_end), dim=-1)
+        cards = (market[..., 0], reserved, market[..., 1])
+        if self.color_policy is None:
+            before, middle, after = global_moves
+            logits = torch.cat((before, *cards, middle, nobles, after), dim=-1)
+        else:
+            deck_and_pass, discard_gold, confirm = global_moves
+            distinct, double, discard, use_gold = self.color_policy(encoded[:, COLOR_START:], context)
+            logits = torch.cat((distinct, double, *cards, deck_and_pass, discard, discard_gold, nobles,
+                                use_gold, confirm), dim=-1)
         if plan_values is not None:
             logits = logits + action_bias
         return self.outcomes(context, logits, legal_mask), plan_values

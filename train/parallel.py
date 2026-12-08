@@ -67,7 +67,7 @@ class WorkerFailure:
     traceback: str
 
 
-def _worker(connection: Connection, catalog: Catalog, physics: bool, include_obs: bool, plan) -> None:
+def _worker(connection: Connection, catalog: Catalog, physics: bool, include_obs: bool, plan, color_entities: bool) -> None:
     try:
         torch.set_num_threads(1)
         greedy = GreedyAgent()
@@ -85,7 +85,8 @@ def _worker(connection: Connection, catalog: Catalog, physics: bool, include_obs
                 if role == "greedy":
                     action = greedy.select_action(obs, mask)
                 else:
-                    tokens, legal = encode_observation(obs, mask, use_domain_physics=physics, plan=plan)
+                    tokens, legal = encode_observation(obs, mask, use_domain_physics=physics, plan=plan,
+                                                        color_entities=color_entities)
                     connection.send(Request(spec, seat, role, trace.timing(), tokens.numpy(), legal.numpy(),
                                             obs if include_obs else None, mask))
                     action = connection.recv()
@@ -108,7 +109,8 @@ def _worker(connection: Connection, catalog: Catalog, physics: bool, include_obs
 class ParallelGames:
     backend = None
 
-    def __init__(self, catalog: Catalog, workers: int, *, physics: bool, include_observations: bool = False, plan=None) -> None:
+    def __init__(self, catalog: Catalog, workers: int, *, physics: bool, include_observations: bool = False,
+                 plan=None, color_entities: bool = False) -> None:
         if workers < 1:
             raise ValueError("worker count must be positive")
         self.workers = workers
@@ -116,6 +118,7 @@ class ParallelGames:
         self.physics = physics
         self.include_observations = include_observations
         self.plan = plan
+        self.color_entities = color_entities
         self.processes = []
 
     def __enter__(self) -> "ParallelGames":
@@ -124,7 +127,8 @@ class ParallelGames:
             for _ in range(self.workers):
                 parent, child = context.Pipe()
                 process = context.Process(target=_worker,
-                                          args=(child, self.catalog, self.physics, self.include_observations, self.plan))
+                                          args=(child, self.catalog, self.physics, self.include_observations,
+                                                self.plan, self.color_entities))
                 process.start()
                 child.close()
                 self.processes.append((parent, process))
@@ -207,12 +211,13 @@ class _NativeSlot:
 class NativeGames:
     """Maintain the same game slots and callback as the Python worker pool."""
 
-    def __init__(self, backend, workers: int, *, physics: bool) -> None:
+    def __init__(self, backend, workers: int, *, physics: bool, color_entities: bool = False) -> None:
         if workers < 1:
             raise ValueError("worker count must be positive")
         self.backend = backend
         self.workers = workers
         self.physics = physics
+        self.color_entities = color_entities
 
     def __enter__(self):
         return self
@@ -250,7 +255,7 @@ class NativeGames:
                         continuing.append(slot(next_spec))
             if ready:
                 tokens, masks = self.backend.encode([entry[3] for entry in ready], [entry[4] for entry in ready],
-                                                    self.physics)
+                                                    self.physics, color_entities=self.color_entities)
                 requests = [Request(game.spec, seat, role, game.trace.timing(), tokens[row], masks[row], None,
                                     mask, position, self.backend)
                             for row, (game, seat, role, position, mask) in enumerate(ready)]

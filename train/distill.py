@@ -54,7 +54,7 @@ def _collect(catalog, model, args, search):
 
     started = perf_counter()
     with ParallelGames(catalog, min(args.num_workers, args.games), physics=model.config.physics_enabled,
-                       include_observations=True, plan=model.config.plan) as pool:
+                       include_observations=True, plan=model.config.plan, color_entities=model.config.color_entities) as pool:
         completed = pool.play(specs, choose)
     elapsed = perf_counter() - started
     examples, priors, values = [], [], []
@@ -133,8 +133,8 @@ def main(argv: list[str] | None = None) -> None:
     device = configure_runtime(args, parser)
     catalog, source = load_catalog(args, parser)
     teacher, _ = load_checkpoint(args.checkpoint, device)
-    if teacher.config.architecture != "entity_attention":
-        parser.error("distillation requires an Entity-Attention checkpoint")
+    if teacher.config.architecture == "mlp":
+        parser.error("distillation requires an attention checkpoint")
     student = deepcopy(teacher).train()
     data, priors, targets, collection = _collect(catalog, teacher, args, search)
     optimizer = torch.optim.AdamW(student.parameters(), lr=args.lr)

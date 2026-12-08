@@ -9,6 +9,8 @@ from .state import ActorObservation, Payment, Phase, PlayerObservation, ReserveO
 
 BACKENDS = ("auto", "rust", "python")
 NATIVE_API_VERSION = 3
+COLOR_ENCODING_VERSION = 1
+_COLOR_UPGRADE = "Color entities require arkenstone-native >= 0.3.2. Update with python -m pip install --upgrade ./rust"
 _PHASES = tuple(Phase)
 _PHASE_INDEX = {phase: index for index, phase in enumerate(_PHASES)}
 
@@ -19,7 +21,7 @@ def add_backend_arg(parser) -> None:
     parser.add_argument("--rust-threads", type=int, help="Rayon worker threads for native encoding and search")
 
 
-def load_native(backend):
+def load_native(backend, *, color_entities=False):
     if backend == "python":
         return None
     try:
@@ -31,7 +33,11 @@ def load_native(backend):
             raise RuntimeError("Rust backend is missing. Install it with python -m pip install ./rust") from exc
         return None
     if getattr(module, "API_VERSION", None) == NATIVE_API_VERSION:
-        return module
+        if not color_entities or getattr(module, "COLOR_ENCODING_VERSION", None) == COLOR_ENCODING_VERSION:
+            return module
+        if backend == "rust":
+            raise RuntimeError(_COLOR_UPGRADE)
+        return None
     if backend == "rust":
         raise RuntimeError("Rust backend API is out of date. Update it with python -m pip install --upgrade ./rust")
     return None
@@ -106,10 +112,21 @@ class NativeBackend:
         rng.setstate((version, tuple(advanced), gaussian))
         return NativeWorld(self, world, obs.rules)
 
-    def encode(self, observations, masks, physics):
+    @property
+    def supports_color_entities(self):
+        return getattr(self.module, "COLOR_ENCODING_VERSION", None) == COLOR_ENCODING_VERSION
+
+    def encoding_options(self, color_entities):
+        if not color_entities:
+            return {}
+        if not self.supports_color_entities:
+            raise RuntimeError(_COLOR_UPGRADE)
+        return {"color_entities": True}
+
+    def encode(self, observations, masks, physics, *, color_entities=False):
         start = perf_counter_ns() if self.profile is not None else None
         positions = [(obs, mask.bits) for obs, mask in zip(observations, masks, strict=True)]
-        arrays = self.module.encode_batch(positions, physics)
+        arrays = self.module.encode_batch(positions, physics, **self.encoding_options(color_entities))
         if start is not None:
             self.profile["root_encoding_wall"] += perf_counter_ns() - start
         return arrays

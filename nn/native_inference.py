@@ -12,12 +12,12 @@ from engine import ACTION_COUNT
 from .models import EntityAttentionActorCritic, HORIZONS, MLPActorCritic, Prediction
 
 
-def measured(profile, stage, function, *args):
+def measured(profile, stage, function, *args, **kwargs):
     if profile is None:
-        return function(*args)
+        return function(*args, **kwargs)
     start = perf_counter_ns()
     try:
-        return function(*args)
+        return function(*args, **kwargs)
     finally:
         profile[stage] += perf_counter_ns() - start
 
