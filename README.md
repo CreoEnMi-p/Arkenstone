@@ -114,6 +114,8 @@ Replay Ring 默认在内存中保留最近 50 万个位置。`--replay-mmap DIR`
 
 固定的 `--eval-seed` 用于配对评测和选择 `best.pt`。对手为 Greedy 和由 `--eval-opponent` 指定的冻结快照，省略时冻结初始化权重。终评使用独立的 `--final-eval-seed` 并写入 `final_eval.json`。逐波报告 `gumbel_az.json` 记录回放大小、训练损失、自博弈吞吐、根和叶批次大小及实际深搜比例。`--smoke` 使用较小预算跑完 8 局和两波更新。
 
+`--training-signals` 启用 Issue #27 的 WDL、HL-Gauss、终局归属、动态回放窗口和 EMA。价值仍完全使用真实终局胜平负。套件、独立开关、从零训练 50,000 局和 ONNX 校验的命令见 [Issue #27 训练说明](docs/issue27-training-signals.md)。
+
 训练用 `last.pt` 续训，另按波次原子保存 `wave-XXXX.pt` 供离线竞技场对比。`--keep-last` 默认保留最近 3 份编号快照，设为 0 时关闭编号留档。`best.pt` 按固定配对种子的选模成绩独立保存，分数严格提高才更新。`--reference-weight` 指定冻结快照对手的权重，默认 0.5。已能稳定击败 Greedy 时，可用 `--reference-weight 0.8` 增加冻结快照在选模中的影响。续训沿用原权重，编号快照保留数量可调整。 新训练使用没有 Gumbel-AZ 产物的输出目录。继续写入原目录时，使用该目录的 `last.pt`，且目录中的编号快照和日志须与该断点同步或更早。
 
 ## 多卡规划与计划引导搜索

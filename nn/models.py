@@ -20,6 +20,8 @@ from .encoding import (
 )
 
 HORIZONS = (1, 2, 3, 5, 8)
+SCORE_BINS = 41
+SCORE_LIMIT = 2.0
 ARCHITECTURES = ("mlp", "entity_attention", "color_attention")
 COLOR_PRESETS = {"compact": (128, 4), "expanded": (192, 5)}
 PLAN_MODES = ("off", "features", "attention")
@@ -36,6 +38,8 @@ class ModelConfig:
     plan_mode: str = "off"
     plan_cards: int = 4
     plan_beam: int = 6
+    wdl: bool = False
+    hl_gauss: bool = False
 
     def __post_init__(self) -> None:
         if self.architecture not in ARCHITECTURES:
@@ -77,23 +81,34 @@ class Prediction(NamedTuple):
 
 
 class OutcomeHeads(nn.Module):
-    def __init__(self, width: int) -> None:
+    def __init__(self, width: int, config: ModelConfig) -> None:
         super().__init__()
-        self.value_head = nn.Linear(width, 1)
+        self.wdl = config.wdl
+        self.hl_gauss = config.hl_gauss
+        self.value_head = nn.Linear(width, 3 if self.wdl else 1)
         self.horizon_head = nn.Linear(width, 2 * len(HORIZONS))
-        self.score_diff_head = nn.Linear(width, 1)
+        self.score_diff_head = nn.Linear(width, SCORE_BINS if self.hl_gauss else 1)
+        self.register_buffer("score_bins", torch.linspace(-SCORE_LIMIT, SCORE_LIMIT, SCORE_BINS),
+                             persistent=False)
 
-    def forward(self, context: torch.Tensor, logits: torch.Tensor, mask: torch.Tensor) -> Prediction:
+    def forward(self, context: torch.Tensor, logits: torch.Tensor, mask: torch.Tensor,
+                *, distribution_logits: bool = False) -> Prediction:
         horizon = self.horizon_head(context).float().reshape(-1, 2, len(HORIZONS))
         # Positive increments guarantee cumulative probabilities across deadlines.
         base, increments = horizon[..., :1], F.softplus(horizon[..., 1:])
         horizon = torch.cat((base, base + increments.cumsum(dim=-1)), dim=-1)
-        return Prediction(
-            logits.float().masked_fill(~mask, -torch.inf),
-            self.value_head(context).float().squeeze(-1).tanh(),
-            horizon,
-            self.score_diff_head(context).float().squeeze(-1),
-        )
+        value = self.value_head(context).float()
+        if not self.wdl:
+            value = value.squeeze(-1).tanh()
+        elif not distribution_logits:
+            probabilities = value.softmax(dim=-1)  # loss, draw, win
+            value = probabilities[:, 2] - probabilities[:, 0]
+        score = self.score_diff_head(context).float()
+        if not self.hl_gauss:
+            score = score.squeeze(-1)
+        elif not distribution_logits:
+            score = (score.softmax(dim=-1) * self.score_bins.float()).sum(dim=-1)
+        return Prediction(logits.float().masked_fill(~mask, -torch.inf), value, horizon, score)
 
 
 class MLPActorCritic(nn.Module):
@@ -105,11 +120,16 @@ class MLPActorCritic(nn.Module):
             nn.Linear(config.hidden, config.hidden), nn.Tanh(),
         )
         self.policy = nn.Linear(config.hidden, ACTION_COUNT)
-        self.outcomes = OutcomeHeads(config.hidden)
+        self.outcomes = OutcomeHeads(config.hidden, config)
 
     def forward(self, tokens: torch.Tensor, legal_mask: torch.Tensor) -> Prediction:
         context = self.backbone(tokens[..., :RAW_WIDTH].flatten(1))
         return self.outcomes(context, self.policy(context), legal_mask)
+
+    def training_outputs(self, tokens: torch.Tensor, legal_mask: torch.Tensor):
+        context = self.backbone(tokens[..., :RAW_WIDTH].flatten(1))
+        prediction = self.outcomes(context, self.policy(context), legal_mask, distribution_logits=True)
+        return prediction, None, context, None
 
 
 class AttentionBlock(nn.Module):
@@ -257,13 +277,20 @@ class EntityAttentionActorCritic(nn.Module):
             (Action.BUY_MARKET, Action.CHOOSE_NOBLE - Action.RESERVE_DECK, ACTION_COUNT - Action.USE_GOLD)
         )
         self.global_policy = nn.Linear(width, sum(self.global_counts))
-        self.outcomes = OutcomeHeads(width)
+        self.outcomes = OutcomeHeads(width, config)
         self.plans = PlanEncoder(config) if config.plan is not None else None
 
     def forward(self, tokens: torch.Tensor, legal_mask: torch.Tensor) -> Prediction:
         return self.forward_with_plans(tokens, legal_mask)[0]
 
     def forward_with_plans(self, tokens: torch.Tensor, legal_mask: torch.Tensor):
+        prediction, plan_values, _, _ = self._forward(tokens, legal_mask, distribution_logits=False)
+        return prediction, plan_values
+
+    def training_outputs(self, tokens: torch.Tensor, legal_mask: torch.Tensor):
+        return self._forward(tokens, legal_mask, distribution_logits=True)
+
+    def _forward(self, tokens: torch.Tensor, legal_mask: torch.Tensor, *, distribution_logits: bool):
         plan_tokens = tokens[:, self.config.entity_rows:]
         tokens = tokens[:, :self.config.entity_rows]
         present = tokens[..., 0].bool()
@@ -293,7 +320,8 @@ class EntityAttentionActorCritic(nn.Module):
                                 use_gold, confirm), dim=-1)
         if plan_values is not None:
             logits = logits + action_bias
-        return self.outcomes(context, logits, legal_mask), plan_values
+        prediction = self.outcomes(context, logits, legal_mask, distribution_logits=distribution_logits)
+        return prediction, plan_values, context, encoded
 
 
 ActorCritic = MLPActorCritic | EntityAttentionActorCritic

@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from fractions import Fraction
 from hashlib import sha256
+from itertools import chain
 import json
 from math import cos, isfinite, pi
 from pathlib import Path
@@ -13,6 +14,7 @@ from random import Random
 import re
 from tempfile import TemporaryDirectory
 from time import perf_counter
+from typing import NamedTuple
 
 import torch
 from torch.nn import functional as F
@@ -32,9 +34,18 @@ from search.gumbel_native import NativeSearchRequest, native_search_batch
 
 from .common import (add_model_args, add_runtime_args, argument_metadata, auxiliary_losses,
                      configure_runtime, model_config, write_json)
-from .data import Batch, Frame
+from .data import Batch, Frame, entity_ids, next_opponent_actions
 from .parallel import GameSpec, NativeGames, ParallelGames, Request, batch_inputs
 from .replay import ReplayCredit, ReplayRing
+from .signals import (EXPERIMENT, RolloutHeads, Signals, configure_distributions, masked_class_loss,
+                      score_distribution, update_ema, value_loss as terminal_value_loss)
+
+
+class Decision(NamedTuple):
+    action: int
+    policy: tuple[float, ...]
+    search_value: float = float("nan")
+    root_value: float | None = None
 
 
 def _proven_action(request: Request) -> int | None:
@@ -65,7 +76,7 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
         if action is None:
             pending[index] = request
         else:
-            decisions[index] = (action, tuple(float(action == a) for a in range(ACTION_COUNT)))
+            decisions[index] = Decision(action, tuple(float(action == a) for a in range(ACTION_COUNT)))
     if pending:
         group = list(pending.values())
         if backend is not None:
@@ -92,14 +103,14 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
                    native_search_batch(backend, positions, searches, agent, telemetry, evaluator=evaluator,
                                        double_buffer=double_buffer))
         for index, search, result in zip(pending, searches, results, strict=True):
-            decisions[index] = (result.action, result.probabilities)
+            decisions[index] = Decision(result.action, result.probabilities, result.value, search.policy.value)
             telemetry["simulations"] += search.config.simulations
             telemetry["depth_sum"] += result.mean_depth * search.config.simulations
             telemetry["max_depth"] = max(telemetry["max_depth"], result.max_depth)
     return [decisions[index] for index in range(len(requests))]
 
 
-def _collect(pool, model, args, search, rng, *, evaluator=None):
+def _collect(pool, model, args, search, rng, *, evaluator=None, signals=Signals()):
     agent = NeuralAgent(model, amp=args.amp)
     if evaluator is None and pool.backend is not None:
         profile = Counter() if args.profile else None
@@ -120,11 +131,13 @@ def _collect(pool, model, args, search, rng, *, evaluator=None):
                             endgame=args.endgame, backend=pool.backend, evaluator=evaluator,
                             double_buffer=args.double_buffer)
         actions = []
-        for request, (action, policy), flag in zip(requests, decisions, deep, strict=True):
-            frame = Frame(torch.from_numpy(request.tokens), torch.from_numpy(request.legal), action,
-                          request.seat, request.timing)
-            frames[request.spec.index].append((frame, policy if flag else None))
-            actions.append(action)
+        for request, decision, flag in zip(requests, decisions, deep, strict=True):
+            frame = Frame(torch.from_numpy(request.tokens), torch.from_numpy(request.legal), decision.action,
+                          request.seat, request.timing,
+                          entity_ids(request.observation) if signals.ownership_weight else None)
+            policy = decision.policy if flag or signals.fast_policy_weight else (0.0,) * ACTION_COUNT
+            frames[request.spec.index].append((frame, policy, flag, decision.search_value))
+            actions.append(decision.action)
         return actions
 
     start = perf_counter()
@@ -138,12 +151,13 @@ def _collect(pool, model, args, search, rng, *, evaluator=None):
     elapsed = perf_counter() - start
     episodes = []
     for game in games:
-        examples, policies, mask = [], [], []
-        for frame, policy in frames[game.index]:
-            examples.append(game.episode.example(frame))
-            policies.append(policy if policy is not None else (0.0,) * ACTION_COUNT)
-            mask.append(policy is not None)
-        episodes.append((Batch.stack(examples), torch.tensor(policies, dtype=torch.float32), torch.tensor(mask)))
+        positions, policies, deep, search_values = zip(*frames[game.index], strict=True)
+        batch = Batch.stack([game.episode.example(frame) for frame in positions])
+        batch = replace(batch,
+                        opp_actions=next_opponent_actions(positions) if signals.opp_policy_weight else None,
+                        search_values=torch.tensor(search_values, dtype=torch.float32)
+                        if signals.search_value_weight else None)
+        episodes.append((batch, torch.tensor(policies, dtype=torch.float32), torch.tensor(deep)))
 
     positions = sum(game.micro_steps for game in games)
     return episodes, {
@@ -164,28 +178,38 @@ def _collect(pool, model, args, search, rng, *, evaluator=None):
     }
 
 
-def _losses(prediction, batch, policy, policy_mask):
+def _losses(prediction, batch, policy, policy_mask, signals=Signals()):
     log_probs = prediction.logits.float().log_softmax(dim=-1).masked_fill(~batch.masks, 0.0)
     policy_rows = -(policy * log_probs).sum(dim=-1)
-    policy_loss = (policy_rows * policy_mask).sum() / policy_mask.sum().clamp_min(1)
-    value_loss = F.mse_loss(prediction.value.float(), batch.outcomes)
-    horizon, score = auxiliary_losses(prediction, batch)
+    weights = torch.where(policy_mask, 1.0, signals.fast_policy_weight) if signals.fast_policy_weight else policy_mask
+    policy_loss = (policy_rows * weights).sum() / weights.sum().clamp_min(1)
+    value_loss = terminal_value_loss(prediction.value, batch.outcomes, batch.search_values,
+                                     wdl=signals.wdl, weight=signals.search_value_weight)
+    score_targets = score_distribution(batch.score_diffs) if signals.hl_gauss else None
+    horizon, score = auxiliary_losses(prediction, batch, score_targets=score_targets)
     return policy_loss, value_loss, horizon, score
 
 
-def _update(model, replay, optimizer, scheduler, args, device, steps):
+def _update(model, replay, optimizer, scheduler, args, device, steps, *, signals=None, heads=None, ema=None):
+    if signals is None:
+        signals = Signals(wdl=model.config.wdl, hl_gauss=model.config.hl_gauss)
     model.train()
     totals = Counter()
     for _ in range(steps):
         batch, policy, mask = replay.sample(args.batch_size, device)
-        plan_values = None
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.amp):
-            if model.config.plan is None:
-                prediction = model(batch.tokens, batch.masks)
-            else:
-                prediction, plan_values = model.forward_with_plans(batch.tokens, batch.masks)
-        policy_loss, value_loss, horizon, score = _losses(prediction, batch, policy, mask)
+            prediction, plan_values, context, entities = model.training_outputs(batch.tokens, batch.masks)
+            ownership, opponent = heads(context, entities) if heads is not None else (None, None)
+        policy_loss, value_loss, horizon, score = _losses(prediction, batch, policy, mask, signals)
         loss = policy_loss + value_loss + 0.25 * horizon + 0.075 * score
+        if ownership is not None:
+            ownership_loss = masked_class_loss(ownership, batch.ownership)
+            loss = loss + signals.ownership_weight * ownership_loss
+            totals["ownership_loss"] += ownership_loss.item()
+        if opponent is not None:
+            opponent_loss = masked_class_loss(opponent, batch.opp_actions)
+            loss = loss + signals.opp_policy_weight * opponent_loss
+            totals["opp_policy_loss"] += opponent_loss.item()
         if plan_values is not None:
             # Outcome of the played continuation, conditioned on agreeing with
             # the route's first action. Unplayed routes have no outcome label.
@@ -197,9 +221,12 @@ def _update(model, replay, optimizer, scheduler, args, device, steps):
             totals["plan_loss"] += plan_loss.item()
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(chain(model.parameters(), heads.parameters()) if heads is not None
+                                      else model.parameters(), 1.0)
         optimizer.step()
         scheduler.step()
+        if ema is not None:
+            update_ema(ema, model, signals.ema_decay)
         for name, value in (("loss", loss), ("policy_loss", policy_loss), ("value_loss", value_loss),
                             ("horizon_loss", horizon), ("score_diff_loss", score)):
             totals[name] += value.item()
@@ -348,6 +375,16 @@ def _parse(argv):
     parser.add_argument("--replay-mmap", type=Path, help="Directory for a temporary memory-mapped replay")
     parser.add_argument("--replay-capacity", type=int, default=500_000)
     parser.add_argument("--replay-ratio", type=float, default=2.0, help="Sampled replay positions per new position")
+    parser.add_argument("--training-signals", action="store_true",
+                        help="Enable experimental WDL, HL-Gauss, ownership, dynamic replay and EMA")
+    parser.add_argument("--wdl", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--hl-gauss", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--ownership-weight", type=float, help="Ownership CE weight (0.25 with --training-signals)")
+    parser.add_argument("--opp-policy-weight", type=float, help="Opponent's first action CE weight (default 0)")
+    parser.add_argument("--search-value-weight", type=float, help="Experimental search value mix (default 0)")
+    parser.add_argument("--fast-policy-weight", type=float, help="Shallow search policy row weight (default 0)")
+    parser.add_argument("--replay-window-scale", type=float, help="Coefficient of N**0.75 (0 disables the window)")
+    parser.add_argument("--ema-decay", type=float, help="EMA on each optimizer step (0 disables EMA)")
     parser.add_argument("--warmup-games", type=int)
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--games-per-wave", type=int)
@@ -414,7 +451,18 @@ def _parse(argv):
     return parser, args, search
 
 
-def _training_contract(args, catalog):
+def _signal_options(args, model, state):
+    if args.training_signals:
+        defaults = EXPERIMENT
+    elif state is not None:
+        defaults = Signals(**state["contract"].get("signals", {}))
+    else:
+        defaults = Signals(wdl=model.config.wdl, hl_gauss=model.config.hl_gauss)
+    return replace(defaults, **{name: value for name in asdict(defaults)
+                                if (value := getattr(args, name)) is not None})
+
+
+def _training_contract(args, catalog, signals=Signals()):
     names = ("seed", "replay_ratio", "batch_size", "warmup_steps", "decay_steps", "lr",
              "eval_seed", "eval_games", "eval_simulations", "endgame", "candidates", "search_depth",
              "turn_depth", "c_visit", "c_scale", "q_norm")
@@ -425,6 +473,8 @@ def _training_contract(args, catalog):
             contract[name] = value
     if args.reference_weight != 0.5:
         contract["reference_weight"] = args.reference_weight
+    if signals != Signals():
+        contract["signals"] = asdict(signals)
     return contract
 
 
@@ -437,6 +487,17 @@ def main(argv: list[str] | None = None) -> None:
     state = metadata.get("training_state")
     if args.resume and (state is None or state.get("version") != 1):
         parser.error("--resume requires a resumable Gumbel-AZ checkpoint")
+    signals = _signal_options(args, model, state)
+    if not all(isfinite(value) and value >= 0 for value in
+               (signals.ownership_weight, signals.opp_policy_weight, signals.replay_window_scale)):
+        parser.error("auxiliary weights and replay window scale must be finite and nonnegative")
+    if not 0 <= signals.search_value_weight <= 1 or not 0 <= signals.fast_policy_weight <= 1:
+        parser.error("search value and fast policy weights must be in [0, 1]")
+    if not 0 <= signals.ema_decay < 1:
+        parser.error("EMA decay must be in [0, 1)")
+    contract = _training_contract(args, catalog, signals)
+    if args.resume and state["contract"] != contract:
+        parser.error("catalog, optimizer schedule, selection or training signals differ from the resume checkpoint")
     _validate_output(parser, args, state["wave"] if args.resume else 0)
     if any(value is not None for value in (args.plan_mode, args.plan_cards, args.plan_beam)):
         try:
@@ -444,33 +505,47 @@ def main(argv: list[str] | None = None) -> None:
                                args.plan_cards or model.config.plan_cards, args.plan_beam or model.config.plan_beam)
         except ValueError as error:
             parser.error(str(error))
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    if not args.resume:
+        reference = load_checkpoint(args.eval_opponent, device)[0] if args.eval_opponent else deepcopy(model)
+        model = configure_distributions(model, signals)
+    heads = None
+    if signals.ownership_weight or signals.opp_policy_weight:
+        try:
+            with torch.random.fork_rng(devices=[]):
+                heads = RolloutHeads(model.config, signals).to(device)
+        except ValueError as error:
+            parser.error(str(error))
+    ema = deepcopy(model).requires_grad_(False).eval() if signals.ema_decay else None
+    selection_model = ema if ema is not None else model
+    parameters = chain(model.parameters(), heads.parameters()) if heads is not None else model.parameters()
+    optimizer = torch.optim.AdamW(parameters, lr=args.lr, weight_decay=0.01)
     scheduler = _schedule(args, optimizer)
     rng = Random(args.seed)
-    contract = _training_contract(args, catalog)
     completed = previous_wave = 0
     progress = []
     best_score = best_weights = None
     balance = Fraction(0)
+    replay_seen = 0
 
     if args.resume:
-        if state["contract"] != contract:
-            parser.error("catalog, optimizer schedule or selection settings differ from the resume checkpoint")
         completed, previous_wave, progress = state["games"], state["wave"], state["progress"]
         if previous_wave > args.waves:
             parser.error("--waves cannot precede the saved wave")
         best_score, best_weights = state["best_score"], state["best_weights"]
         balance = Fraction(*state["credit"])
+        replay_seen = state.get("replay_seen", sum(row["positions"] for row in progress))
         reference = build_model(ModelConfig(**state["reference_config"])).to(device)
         reference.load_state_dict(state["reference_weights"])
+        if heads is not None:
+            heads.load_state_dict(state["rollout_heads"])
+        if ema is not None:
+            ema.load_state_dict(state["ema_weights"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         rng.setstate(state["python_rng"])
         torch.set_rng_state(state["torch_rng"])
         if device.type == "cuda" and state["cuda_rng"] is not None:
             torch.cuda.set_rng_state(state["cuda_rng"])
-    else:
-        reference = load_checkpoint(args.eval_opponent, device)[0] if args.eval_opponent else deepcopy(model)
     plan_search = model.config.plan is not None or reference.config.plan is not None or search.plan_prior_weight
     if plan_search and args.backend == "rust":
         parser.error("multicard planning in Gumbel-AZ uses --backend python")
@@ -487,6 +562,7 @@ def main(argv: list[str] | None = None) -> None:
     reference_weights = _cpu_weights(reference)
 
     metadata = argument_metadata(args, source, device)
+    metadata["training_signals"] = asdict(signals)
     metadata["backend"] = "rust" if native is not None else "python"
     backend = NativeBackend(native, catalog, args.rust_threads) if native is not None else None
     if backend is not None:
@@ -499,15 +575,19 @@ def main(argv: list[str] | None = None) -> None:
     fresh_games = 0
     workers = min(args.num_workers, max(args.games_per_wave, args.eval_games))
     pool = (NativeGames(backend, workers, physics=model.config.physics_enabled,
-                        color_entities=model.config.color_entities)
+                        color_entities=model.config.color_entities, record_owners=bool(signals.ownership_weight))
             if native is not None else ParallelGames(catalog, workers, physics=model.config.physics_enabled,
                                                        include_observations=True, plan=model.config.plan,
-                                                       color_entities=model.config.color_entities))
+                                                       color_entities=model.config.color_entities,
+                                                       record_owners=bool(signals.ownership_weight)))
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
     started = perf_counter()
     try:
-        with ReplayRing(args.replay_capacity, mmap_path) as replay, pool:
+        with ReplayRing(args.replay_capacity, mmap_path, window_scale=signals.replay_window_scale,
+                        seen=replay_seen) as replay, pool:
             for wave in range(previous_wave + 1, args.waves + 1):
-                episodes, collection = _collect(pool, model, args, search, rng)
+                episodes, collection = _collect(pool, model, args, search, rng, signals=signals)
                 steps = 0
                 for episode in episodes:
                     replay.append(*episode)
@@ -515,19 +595,24 @@ def main(argv: list[str] | None = None) -> None:
                     if fresh_games >= args.warmup_games:
                         steps += credit.earn(len(episode[0]))
                 completed += len(episodes)
-                losses = _update(model, replay, optimizer, scheduler, args, device, steps)
+                losses = _update(model, replay, optimizer, scheduler, args, device, steps,
+                                 signals=signals, heads=heads, ema=ema)
                 entry = {"wave": wave, "total_games": completed, "replay_size": replay.size,
+                         "replay_window": replay.window, "replay_seen": replay.seen,
                          "replay_credit": float(credit.balance), "optimizer_steps": steps,
                          "lr": optimizer.param_groups[0]["lr"], **collection, **losses}
                 improved = False
                 if wave % args.eval_every == 0 or wave == args.waves:
-                    evaluation = _evaluate(pool, model, reference, args, search, args.eval_seed)
+                    evaluation = _evaluate(pool, selection_model, reference, args, search, args.eval_seed)
                     entry["selection"] = evaluation
                     score = _selection_score(evaluation, args.reference_weight)
                     entry["selection_score"] = score
                     if best_score is None or score > best_score:
-                        best_score, best_weights = score, _cpu_weights(model)
+                        best_score, best_weights = score, _cpu_weights(selection_model)
                         improved = True
+                if device.type == "cuda":
+                    entry["cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+                    entry["cuda_peak_reserved_bytes"] = torch.cuda.max_memory_reserved(device)
                 entry["run_seconds"] = perf_counter() - started
                 progress.append(entry)
                 state = {
@@ -538,15 +623,21 @@ def main(argv: list[str] | None = None) -> None:
                     "cuda_rng": torch.cuda.get_rng_state() if device.type == "cuda" else None,
                     "reference_config": asdict(reference.config), "reference_weights": reference_weights,
                     "best_score": best_score, "best_weights": best_weights,
+                    "replay_seen": replay.seen,
                 }
+                if heads is not None:
+                    state["rollout_heads"] = heads.state_dict()
+                if ema is not None:
+                    state["ema_weights"] = _cpu_weights(ema)
                 training = {"stage": "gumbel_az", "wave": wave}
                 if args.keep_last:
                     snapshot = dict(training)
                     if "selection" in entry:
                         snapshot["selection"] = entry["selection"]
-                    save_checkpoint(args.output_dir / f"wave-{wave:04d}.pt", model, seed=args.seed, training=snapshot)
+                    save_checkpoint(args.output_dir / f"wave-{wave:04d}.pt", selection_model, seed=args.seed,
+                                    training=snapshot)
                 if improved:
-                    save_checkpoint(args.output_dir / "best.pt", model, seed=args.seed,
+                    save_checkpoint(args.output_dir / "best.pt", selection_model, seed=args.seed,
                                     training={**training, "selection": entry["selection"]})
                 save_checkpoint(args.output_dir / "last.pt", model, seed=args.seed,
                                 training=training, training_state=state)
@@ -560,10 +651,10 @@ def main(argv: list[str] | None = None) -> None:
             if args.resume:
                 best = max((entry for entry in progress if "selection" in entry),
                            key=lambda entry: _selection_score(entry["selection"], args.reference_weight))
-                _restore_best(args.output_dir / "best.pt", model, args.seed, best, best_weights)
+                _restore_best(args.output_dir / "best.pt", selection_model, args.seed, best, best_weights)
             if args.final_eval:
-                model.load_state_dict(best_weights)
-                report = _evaluate(pool, model, reference, args, search, args.final_eval_seed)
+                selection_model.load_state_dict(best_weights)
+                report = _evaluate(pool, selection_model, reference, args, search, args.final_eval_seed)
                 write_json(args.output_dir / "final_eval.json", report)
     finally:
         if replay_dir is not None:
