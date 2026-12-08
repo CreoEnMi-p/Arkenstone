@@ -66,7 +66,9 @@ class ReplayRing:
         rows = self._rows[indices]
 
         def tensor(name: str) -> torch.Tensor:
-            return torch.from_numpy(np.ascontiguousarray(rows[name])).to(device)
+            # NumPy can mark a one-row structured view contiguous despite an
+            # outer stride that PyTorch cannot represent for that column dtype.
+            return torch.from_numpy(rows[name].copy()).to(device)
 
         columns = {name: tensor(name) for name in rows.dtype.names if name not in ("policy", "policy_mask")}
         return Batch(**columns), tensor("policy"), tensor("policy_mask")

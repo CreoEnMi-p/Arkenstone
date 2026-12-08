@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -6,10 +8,10 @@ import torch.nn.functional as F
 from engine import WorldState
 from engine.state import ReservedCard
 from nn.checkpoints import load_checkpoint
-from nn.encoding import NOBLE_START, OPP_RESERVE_START, SELF_RESERVE_START
+from nn.encoding import NOBLE_START, OPP_RESERVE_START, SELF_RESERVE_START, encode_observation
 from nn.models import SCORE_BINS, ModelConfig, build_model
 from train.data import Batch, EpisodeTrace, Frame, IGNORE_TARGET, entity_ids, next_opponent_actions
-from train.gumbel_az import _parse, _signal_options, main
+from train.gumbel_az import _parse, _signal_options, _update, main
 from train.replay import ReplayRing
 from train.signals import EXPERIMENT, masked_class_loss, score_distribution, update_ema, value_loss
 
@@ -80,6 +82,23 @@ def test_empty_auxiliary_labels_have_zero_loss_and_gradient():
     loss = masked_class_loss(logits, torch.full((1, 3), IGNORE_TARGET, dtype=torch.int8))
     loss.backward()
     assert loss == 0 and torch.count_nonzero(logits.grad) == 0
+
+
+def test_shared_replay_update_accepts_distribution_checkpoint_without_signal_flags(catalog):
+    world = WorldState.new(catalog, seed=2705)
+    mask = world.legal_mask()
+    tokens, legal = encode_observation(world.get_observation(0), mask, use_domain_physics=False)
+    action = next(mask.actions())
+    batch = Batch(tokens[None], legal[None], torch.tensor([action]), torch.tensor([1.0]),
+                  torch.ones(1, 2, 5), torch.ones(1, 2, 5), torch.zeros(1))
+    model = build_model(ModelConfig(d_model=8, n_layers=1, use_domain_physics=False, wdl=True, hl_gauss=True))
+    optimizer = torch.optim.AdamW(model.parameters())
+    schedule = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.0)
+    with ReplayRing(1) as replay:
+        replay.append(batch, F.one_hot(batch.actions, legal.numel()).float(), torch.ones(1, dtype=torch.bool))
+        losses = _update(model, replay, optimizer, schedule, SimpleNamespace(batch_size=1, amp=False),
+                         torch.device("cpu"), 1)
+    assert 0 < losses["value_loss"] < 10 and 0 < losses["score_diff_loss"] < 10
 
 
 def test_dynamic_replay_only_samples_recent_physical_rows_and_keeps_optional_labels(monkeypatch, tmp_path):

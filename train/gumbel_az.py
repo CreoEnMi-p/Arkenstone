@@ -190,7 +190,9 @@ def _losses(prediction, batch, policy, policy_mask, signals=Signals()):
     return policy_loss, value_loss, horizon, score
 
 
-def _update(model, replay, optimizer, scheduler, args, device, steps, *, signals=Signals(), heads=None, ema=None):
+def _update(model, replay, optimizer, scheduler, args, device, steps, *, signals=None, heads=None, ema=None):
+    if signals is None:
+        signals = Signals(wdl=model.config.wdl, hl_gauss=model.config.hl_gauss)
     model.train()
     totals = Counter()
     for _ in range(steps):
