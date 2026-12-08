@@ -45,6 +45,8 @@ python -m nn.export_onnx results/run/best.pt results/run/model.onnx --verify --c
 | Python / Rust 编码 | 500 个标准盘面逐位对齐，覆盖打开和关闭物理特征 |
 | 信息隔离 | 替换对手暗留身份并调整未见牌堆后，编码和模型输出完全一致 |
 | ONNX Runtime WebAssembly CPU | 1、3、8 行动态批量，紧凑档、扩容档和第 22 波训练快照的最大误差为 1.79e-6，非法掩码及 argmax 完全一致 |
+| Windows 原生 ONNX Runtime 1.22.1 CPU | 第 22 波训练快照的 logits 最大误差为 1.31e-6，value 为 5.82e-7，非法掩码及 argmax 完全一致。两档模型的原生 ONNX 回归均通过 |
+| 回归测试 | cargo test 通过 7 项，pytest 通过 128 项，分 CPU、ONNX、CUDA 环境执行 |
 
 ## 自博弈对照
 
