@@ -90,6 +90,8 @@ def main(argv=None):
 
     runtime = LeafEvaluator(agent, args.inference_batch, compile_model=args.compile, unpadding=args.unpadding)         if args.pool_slots or args.compile or args.unpadding else None
 
+    scorer = NativeEvaluator(agent, leaf_runtime=runtime) if not args.pool_slots else None
+
     def run(games, seed, *, measured):
         settings = argparse.Namespace(**vars(args))
         settings.games_per_wave = games
@@ -102,7 +104,6 @@ def main(argv=None):
                                       on_game=completed if measured else None)
         with NativeGames(backend, args.num_workers, physics=model.config.physics_enabled,
                          color_entities=model.config.color_entities) as pool:
-            scorer = NativeEvaluator(agent, leaf_runtime=runtime)
             _episodes, result = _collect(pool, model, settings, search, rng, evaluator=scorer)
             if device.type == "cuda":
                 result["peak_cuda_bytes"] = torch.cuda.max_memory_reserved(device)

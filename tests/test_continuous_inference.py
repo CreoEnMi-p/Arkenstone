@@ -171,7 +171,9 @@ def test_dominant_stop_preserves_selected_action_and_virtual_waves_save_rounds(b
             saved += ref[1] - stop[1]
             if index % 2 == 0 and mode == "none":
                 parallel = run(position, mask, prior, mode, 8, False)
+                stopped_parallel = run(position, mask, prior, mode, 8, True)
                 assert parallel[1] == ref[1] == 128
+                assert stopped_parallel[0] == parallel[0] and stopped_parallel[1] <= parallel[1]
                 batched_waves.append((ref[2], parallel[2]))
     assert saved > 0
     assert any(new <= 7 < old for old, new in batched_waves)

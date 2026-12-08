@@ -338,8 +338,8 @@ def main() -> None:
     backend = None if native is None else NativeBackend(native, catalog, args.rust_threads)
     if min(args.wave_samples, args.inference_batch) < 1:
         parser.error("wave samples and inference batch must be positive")
-    if args.dominant_stop and (args.gumbel_scale != 0 or args.wave_samples != 1):
-        parser.error("--dominant-stop requires unperturbed, single-sample waves")
+    if args.dominant_stop and args.gumbel_scale != 0:
+        parser.error("--dominant-stop requires --gumbel-scale 0")
     experimental = args.compile or args.unpadding or args.wave_samples != 1 or args.dominant_stop
     if experimental and (native is None or not hasattr(native, "SelfPlayPool")):
         parser.error("rebuild the Rust extension to use the experimental inference options")

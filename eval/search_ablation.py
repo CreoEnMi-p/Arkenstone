@@ -60,7 +60,8 @@ def _run_arm(catalog, model, backend, args, baseline, arm, seed, checkpoint_repo
         batch_seed = rng.getrandbits(64)
         batch_pairs = min(args.batch_pairs, args.pairs - offset)
         arena = quick_eval(catalog, 2 * batch_pairs, batch_seed, contender=contender, opponent=opponent,
-                           names=("experiment", "baseline"), backend=backend, parallel_games=args.parallel_games)
+                           names=("experiment", "baseline"), backend=backend, parallel_games=args.parallel_games,
+                           compile_model=args.compile)
         telemetry = iter(arena["game_telemetry"])
         for first, second in zip(arena["game_results"][::2], arena["game_results"][1::2], strict=True):
             assert first["board_seed"] == second["board_seed"]
@@ -110,6 +111,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--parallel-games", type=int, default=64)
     parser.add_argument("--arm", choices=(*ARMS, "wave_compaction"), help="Run only one treatment against the shared baseline")
     parser.add_argument("--wave-samples", type=int, default=8, help="Parallel simulations for the wave_compaction arm")
+    parser.add_argument("--compile", action="store_true", help="Compile leaf inference for both arms")
     args = parser.parse_args(argv)
     if min(args.simulations, args.pairs, args.batch_pairs, args.parallel_games, args.wave_samples) < 1:
         parser.error("search, pair and parallel game counts must be positive")
@@ -125,8 +127,10 @@ def main(argv: list[str] | None = None) -> None:
         native = load_native(args.backend, color_entities=model.config.color_entities)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
-    if args.arm == "wave_compaction" and (native is None or not hasattr(native, "SelfPlayPool")):
-        parser.error("wave compaction requires a rebuilt Rust backend")
+    if (args.arm == "wave_compaction" or args.compile) and (native is None or not hasattr(native, "SelfPlayPool")):
+        parser.error("wave compaction and compilation require a rebuilt Rust backend")
+    if args.compile and device.type != "cuda":
+        parser.error("--compile requires CUDA")
     if native is not None and model.config.plan is not None:
         parser.error("pass --backend python to evaluate a checkpoint with plan encoding")
     backend = None if native is None else NativeBackend(native, catalog, args.rust_threads)

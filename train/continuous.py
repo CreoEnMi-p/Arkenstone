@@ -10,6 +10,7 @@ import torch
 from engine import ACTION_COUNT
 from nn.encoding import PHYSICS_WIDTH, RAW_WIDTH
 from nn.models import HORIZONS
+from nn.native_inference import measured
 from search.gumbel_native import native_config
 
 _HEADER = Struct("<4s4HqB")
@@ -53,17 +54,18 @@ def self_play_pool(backend, evaluator, specs, args, search, replay=None, *, on_g
                 args.wave_samples, 2048, args.endgame, model.config.physics_enabled, model.config.color_entities)
     pool = backend.module.SelfPlayPool(backend._catalog, seeds, settings)
     counters = Counter()
+    profile = Counter() if args.profile else None
     before_rows, before_valid = evaluator.inference_rows, evaluator.valid_rows
     if evaluator.agent.device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(evaluator.agent.device)
     started = perf_counter()
     while not pool.done():
-        count = pool.next_into(evaluator.token_view, evaluator.mask_view)
+        count = measured(profile, "pool_prepare_wall", pool.next_into, evaluator.token_view, evaluator.mask_view)
         if count:
-            logits, values = evaluator.evaluate(count)
-            leaves = pool.submit(evaluator.token_view, logits, values)
+            logits, values = measured(profile, "pool_inference_wall", evaluator.evaluate, count)
+            leaves = measured(profile, "pool_submit_wall", pool.submit, evaluator.token_view, logits, values)
             roots = count - leaves
-            counters.update(leaf_rows=leaves, leaf_batches=int(leaves > 0),
+            counters.update(leaf_rows=leaves, leaf_batches=int(leaves > 0), inference_batches=1,
                             root_rows=roots, root_batches=int(roots > 0))
             counters["max_leaf_batch"] = max(counters["max_leaf_batch"], leaves)
         for index, positions, sims, depth, maximum, deep, blob in pool.take_completed():
@@ -77,7 +79,7 @@ def self_play_pool(backend, evaluator, specs, args, search, replay=None, *, on_g
                 columns = replay_columns(blob, model.config.entity_rows)
                 if len(columns["actions"]) != positions:
                     raise ValueError("completed native replay row count mismatch")
-                replay.append_columns(columns)
+                measured(profile, "replay_append_wall", replay.append_columns, columns)
             if on_game is not None:
                 on_game(index, positions, blob)
     seconds = perf_counter() - started
@@ -95,6 +97,8 @@ def self_play_pool(backend, evaluator, specs, args, search, replay=None, *, on_g
         "mean_depth": counters["depth_sum"] / max(1, sims),
         "padding_fraction": (inference_rows - valid_rows) / max(1, inference_rows),
         "inventory_validated_games": games + counters["truncated_games"],
+        "mean_inference_batch": inference_rows / max(1, counters["inference_batches"]),
+        **({"profile_ns": dict(profile), "actor_observations_unpacked": 0} if profile is not None else {}),
         **({"peak_cuda_bytes": torch.cuda.max_memory_reserved(evaluator.agent.device)}
            if evaluator.agent.device.type == "cuda" else {}),
     }

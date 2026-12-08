@@ -1,6 +1,7 @@
 """Verify decision and numerical equivalence on reachable standard positions."""
 
 import argparse
+from collections import Counter
 from pathlib import Path
 from random import Random
 
@@ -61,8 +62,9 @@ def main(argv=None):
     parser.add_argument("--onnx", type=Path)
     parser.add_argument("--int8", type=Path)
     parser.add_argument("--compile", action="store_true")
+    parser.add_argument("--wave-checks", type=int, default=0)
     args = parser.parse_args(argv)
-    if min(args.positions, args.simulations, args.batch) < 1:
+    if min(args.positions, args.simulations, args.batch) < 1 or not 0 <= args.wave_checks <= args.positions:
         parser.error("position, simulation and batch counts must be positive")
     if args.cards is None or args.nobles is None:
         parser.error("verification requires the standard catalog")
@@ -118,6 +120,18 @@ def main(argv=None):
         report["selected_actions_equal"] += len(obs)
         report["simulations_base"] += sum(sum(row.visits) for row in baseline)
         report["simulations_early"] += sum(sum(row.visits) for row in optimized)
+        if i < args.wave_checks:
+            comparison = report.setdefault("leaf_waves_at_128", {"wave_1": [], "wave_8": []})
+            for row in range(min(len(obs), args.wave_checks - i)):
+                for samples in (1, 8):
+                    counts = Counter()
+                    full = SearchConfig(128, auto_candidates=True)
+                    request = NativeSearchRequest(masks[row], decisions[row], Random(seeds[row]), full)
+                    result = native_search_batch(backend, positions[row:row + 1], [request], agent,
+                                                 telemetry=counts, evaluator=scorer, wave_samples=samples)[0]
+                    if sum(result.visits) != 128:
+                        raise AssertionError("wave scheduling changed the search budget")
+                    comparison[f"wave_{samples}"].append(counts["leaf_batches"])
         if (i // args.batch + 1) % 8 == 0:
             print(f"validated {i + len(obs)}/{len(boards)} positions", flush=True)
 

@@ -524,10 +524,8 @@ impl Root {
         wave_samples: usize,
         stop_when_dominant: bool,
     ) -> Result<(), &'static str> {
-        if wave_samples == 0
-            || (stop_when_dominant && (self.config.gumbel_scale != 0.0 || wave_samples != 1))
-        {
-            return Err("dominance requires an unperturbed, single-sample wave schedule");
+        if wave_samples == 0 || (stop_when_dominant && self.config.gumbel_scale != 0.0) {
+            return Err("dominance requires unperturbed search and a positive wave size");
         }
         self.wave_samples = wave_samples;
         self.stop_when_dominant = stop_when_dominant;
