@@ -8,7 +8,7 @@ torch = pytest.importorskip("torch")
 from nn.checkpoints import load_checkpoint
 from nn.models import Prediction
 from train.data import Batch
-from train.gumbel_az import _losses, main
+from train.gumbel_az import _losses, _parse, _prune_waves, _selection_score, main
 from train.replay import ReplayCredit, ReplayRing
 
 
@@ -79,5 +79,34 @@ def test_resume_restores_model_optimizer_and_rng_while_rebuilding_replay(tmp_pat
     assert row["selection"]["seed"] == saved["progress"][0]["selection"]["seed"]
     _, best = load_checkpoint(resumed / "best.pt")
     assert best["training"]["wave"] in (1, 2)
+    _, archive = load_checkpoint(resumed / "wave-0002.pt", load_training_state=True)
+    assert archive["training"]["wave"] == 2 and "training_state" not in archive
+    assert (first / "wave-0001.pt").is_file()
     log = json.loads((resumed / "gumbel_az.json").read_text())
     assert len(log["waves"]) == 2 and set(row["selection"]["opponents"]) == {"greedy", "reference"}
+
+
+def test_keep_last_prunes_only_old_numbered_wave_files(tmp_path):
+    _, args, _ = _parse(["--output-dir", str(tmp_path)])
+    names = ("wave-0007.pt", "wave-0008.pt", "wave-9998.pt", "wave-9999.pt", "wave-10000.pt")
+    protected = ("best.pt", "last.pt", "wave-3.pt", "wave-00017.pt", "wave-0001.pt.tmp", "wave-notes.pt")
+    for name in (*names, *protected):
+        (tmp_path / name).write_text(name)
+    (tmp_path / "wave-9997.pt").mkdir()
+    _prune_waves(tmp_path, args.keep_last)
+    assert not any((tmp_path / name).exists() for name in names[:2])
+    for name in (*names[2:], *protected):
+        assert (tmp_path / name).read_text() == name
+    assert (tmp_path / "wave-9997.pt").is_dir()
+
+
+def test_reference_weight_can_reverse_greedy_specialist_preference():
+    def evaluation(greedy, reference):
+        return {"opponents": {"greedy": {"mean_outcome": greedy, "mean_score_diff": 1.0},
+                              "reference": {"mean_outcome": reference, "mean_score_diff": 2.0}}}
+
+    greedy_specialist = evaluation(1, -0.5)
+    stronger_against_reference = evaluation(0, 0.25)
+    assert _selection_score(greedy_specialist) == (0.5, 3)
+    assert _selection_score(greedy_specialist) > _selection_score(stronger_against_reference)
+    assert _selection_score(greedy_specialist, 0.8) < _selection_score(stronger_against_reference, 0.8)

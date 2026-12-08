@@ -109,6 +109,8 @@ Replay Ring 默认在内存中保留最近 50 万个位置。`--replay-mmap DIR`
 
 固定的 `--eval-seed` 用于配对评测和选择 `best.pt`。对手为 Greedy 和由 `--eval-opponent` 指定的冻结快照，省略时冻结初始化权重。终评使用独立的 `--final-eval-seed` 并写入 `final_eval.json`。逐波报告 `gumbel_az.json` 记录回放大小、训练损失、自博弈吞吐、根和叶批次大小及实际深搜比例。`--smoke` 使用较小预算跑完 8 局和两波更新。
 
+训练用 `last.pt` 续训，另按波次原子保存 `wave-XXXX.pt` 供离线竞技场对比。`--keep-last` 默认保留最近 3 份编号快照，设为 0 时关闭编号留档。`best.pt` 按固定配对种子的选模成绩独立保存，分数严格提高才更新。`--reference-weight` 指定冻结快照对手的权重，默认 0.5。已能稳定击败 Greedy 时，可用 `--reference-weight 0.8` 增加冻结快照在选模中的影响。续训沿用原权重，编号快照保留数量可调整。
+
 ## 多卡规划与计划引导搜索
 
 ```powershell
@@ -121,6 +123,20 @@ python -m train.plan_ablation --checkpoint results/az/best.pt --cards local-data
 - 规划分别估计双方在静态已见牌面上的购牌序列，保留时间–得分 Pareto 前沿，并向网络提供至多六条代表路线。收集步骤按当前库存推进，购牌退还支付、累加折扣并结算贵族。规划用公开的牌堆计数推演盲留和所获黄金，并可购入行动者已知的暗留牌。每条路线有首步见证和资源需求。支付期间，对手规划排除已被绑定购买的市场牌。依赖公共牌的路线还计算移除关键牌后的有界重规划结果。重规划时间按同一得分目标比较，找不到同等收益时标为未知。
 - `--plan-prior-weight` 默认是 `0`。启用后，规划在根和内部节点调整先验，合法动作仍可参与候选竞争。翻牌、对手行动和终局回传由信息集搜索处理。带计划的自博弈使用 Python 搜索。配对评测使用 Rust 推进棋局时，带计划的策略组使用 Python 编码和搜索。
 - 恢复自博弈时，模型规划配置由 checkpoint 恢复。计划先验权重沿用原运行的 CLI 值。规划行随经验一起写入 Replay Ring。固定预算的四组对照通过 `train.plan_ablation` 运行，输出独立评测种子、换座逐局成绩和搜索深度。参见 [Issue #14 实验记录](docs/issue14-plan-ablation.md)。
+
+## Splendor-Zero 配对竞技场
+
+在 Python 3.12+ 环境构建本地 `splendor-zero` checkout，提供正式卡表和 Arkenstone 权重即可运行。默认使用 200 个盘面种子，每个盘面交换座次，共 400 局。小规模验证可指定 `--pairs 2`。
+
+```powershell
+$sz = 'C:/path/to/splendor-zero'
+python -m pip install -e "$sz"
+python -m eval.splendor_zero_adapter --splendor-zero "$sz" --cards local-data/cards.json --nobles local-data/nobles.json --checkpoint results/az/best.pt --opponent l1 --output results/splendor-zero-arena.json
+```
+
+使用 `--opponent l2` 对战原生搜索基线，或用 `--opponent neural --opponent-checkpoint PATH` 对战 Splendor-Zero 模型。`--simulations` 和 `--opponent-simulations` 分别控制两方预算，Arkenstone 在 `--simulations 0` 时直接用网络选着。Arkenstone 在适配器内使用 Python 信息集搜索。
+
+对局复用 Splendor-Zero 的 Arena、独立决策随机流和按换座配对抽样的 95% bootstrap 置信区间。适配器按发展卡和贵族的签名匹配卡表，输入来自行动者观测。Arena 和 Arkenstone 内部搜索均采用 V1 结算，优先支付同色筹码，再用黄金补缺口。多枚弃珠由 Arkenstone 逐枚选择，汇总成 V1 动作。换座比分、未完赛数量和置信区间保存在 Arena 报告。验证使用的是 [Splendor-Zero M1 接口](https://github.com/teddyli18000/splendor-zero/blob/f48ce74531acde06b7cdefc4f7dd3683e4cc6304/docs/M1.md)。
 
 ## 参考资料
 
