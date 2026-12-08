@@ -5,6 +5,17 @@ from collections import defaultdict
 from agents import GreedyAgent, RandomAgent
 
 
+def _unpadded_roots(backend, rows, runtime, physics, *, sample):
+    for start in range(0, len(rows), runtime.capacity):
+        positions = [(position, mask.bits) for _, _, mask, position in rows[start:start + runtime.capacity]]
+        backend.encode_into(positions, runtime.token_view, runtime.mask_view, physics, color_entities=True)
+        prediction = runtime.evaluate_root(len(positions))
+        if sample:
+            # Temperature sampling uses each agent's generator on the model device.
+            prediction = prediction._replace(logits=prediction.logits.to(runtime.agent.device))
+        yield prediction
+
+
 def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False, search_rng="mt19937",
                  compile_model=False, unpadding=False, inference_batch=256):
     def observation(obs, position):
@@ -62,27 +73,33 @@ def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False, 
             if compile_model or unpadding:
                 raise ValueError("buffered evaluation requires a native model without plan tokens")
             inputs = [(observation(obs, position), mask) for _, obs, mask, position in rows]
-            prediction = scorer.predict_observations(inputs)
+            batches = (scorer.predict_observations(inputs),)
         else:
-            tokens, masks = backend.encode([position for *_, position in rows],
-                                            [mask for _, _, mask, _ in rows], config.physics_enabled, color_entities=config.color_entities)
+            key = key, compile_model, unpadding, inference_batch
             if key not in evaluators:
                 runtime = None
                 if compile_model or unpadding:
                     runtime = LeafEvaluator(scorer, inference_batch, compile_model=compile_model, unpadding=unpadding)
                 evaluators[key] = NativeEvaluator(scorer, leaf_runtime=runtime)
-            if all(neural.temperature == 0 for _, neural in group):
-                prediction = evaluators[key].predict_root(tokens, masks)
+            evaluator = evaluators[key]
+            sample = any(neural.temperature != 0 for _, neural in group)
+            if unpadding:
+                batches = _unpadded_roots(backend, rows, evaluator.leaf_runtime, config.physics_enabled, sample=sample)
             else:
-                prediction = scorer.predict_batch(torch.from_numpy(tokens), torch.from_numpy(masks))
+                tokens, masks = backend.encode([position for *_, position in rows], [mask for _, _, mask, _ in rows],
+                                               config.physics_enabled, color_entities=config.color_entities)
+                prediction = (scorer.predict_batch(torch.from_numpy(tokens), torch.from_numpy(masks)) if sample
+                              else evaluator.predict_root(tokens, masks))
+                batches = (prediction,)
+        predictions = (Prediction(*(head[row:row + 1] for head in batch))
+                       for batch in batches for row in range(len(batch.logits)))
         pending = []
-        for row, (index, neural) in enumerate(group):
+        for row, ((index, neural), prediction) in enumerate(zip(group, predictions, strict=True)):
             policy, obs, mask, position = cases[index]
-            logits = Prediction(*(value[row:row + 1] for value in prediction))
             if python:
                 obs = inputs[row][0]
             target = obs.rules.target_points if python else position.target_points
-            decision = neural.describe(logits, target)
+            decision = neural.describe(prediction, target)
             if isinstance(policy, HybridAgent):
                 plan = policy.plan(obs, mask, decision) if python else policy.plan(
                     None, mask, decision, native_position=position,

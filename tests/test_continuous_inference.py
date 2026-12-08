@@ -138,6 +138,85 @@ def test_unpadding_matches_dense_on_1000_reachable_positions(catalog):
         assert np.max(np.abs(values - dense.value.numpy())) < 1e-5
         np.testing.assert_array_equal(np.isneginf(logits), ~allowed)
         np.testing.assert_array_equal(logits.argmax(1), dense.logits.argmax(1).numpy())
+        for packed, padded in zip(runtime.evaluate_root(len(batch)), dense, strict=True):
+            torch.testing.assert_close(packed, padded, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_quick_eval_unpadding_runs_policy_only_roots(backend, monkeypatch, device):
+    from eval.quick_eval import quick_eval
+
+    if device == "cuda" and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported()):
+        pytest.skip("CUDA BF16 unavailable")
+    torch.manual_seed(21)
+    model = build_model(ModelConfig("color_attention", d_model=32, n_layers=1)).to(device)
+    packed_forward = model.forward_unpadded
+    shapes = []
+
+    def packed(tokens, masks, indices):
+        shapes.append(tuple(indices.shape))
+        return packed_forward(tokens, masks, indices)
+
+    def dense(*args, **kwargs):
+        pytest.fail("unpadding requested but policy root used dense inference")
+
+    monkeypatch.setattr(model, "forward_unpadded", packed)
+    monkeypatch.setattr(model, "forward", dense)
+    report = quick_eval(
+        backend.catalog, games=2, backend=backend, parallel_games=2, unpadding=True, inference_batch=1,
+        contender=lambda seed: NeuralAgent(model, temperature=0.5, seed=seed, amp=device == "cuda"),
+        opponent=lambda seed: GreedyAgent(), names=("color_attention", "greedy"),
+    )
+    assert len(report["game_results"]) == 2
+    assert shapes and all(rows == 1 for rows, _ in shapes)
+    assert any(entities < model.config.entity_rows for _, entities in shapes)
+    assert "mean_leaf_batch" not in report
+
+
+def test_quick_eval_onnx_reports_native_search_visits(backend, tmp_path, monkeypatch):
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from eval.quick_eval import quick_eval
+    from nn.export_onnx import export_onnx
+    from nn.onnx_inference import OnnxAgent, OnnxCpuEvaluator
+    from search import gumbel_native
+
+    torch.manual_seed(21)
+    model = build_model(ModelConfig("color_attention", d_model=32, n_layers=1))
+    path = tmp_path / "policy.onnx"
+    export_onnx(model, path)
+    evaluator = OnnxCpuEvaluator(path)
+    # One candidate gives a provable action before visiting any leaf.
+    configs = iter((SearchConfig(8, depth=3, candidates=1), SearchConfig(8, depth=3, candidates=2)))
+    searches = []
+    search_batch = gumbel_native.native_search_batch
+
+    def record_search(*args, **kwargs):
+        results = search_batch(*args, **kwargs)
+        searches.extend(results)
+        return results
+
+    monkeypatch.setattr(gumbel_native, "native_search_batch", record_search)
+    report = quick_eval(
+        backend.catalog, games=2, backend=backend, parallel_games=2,
+        contender=lambda seed: OnnxAgent(evaluator, seed=seed, search=next(configs), endgame=True, dominant_stop=True),
+        opponent=lambda seed: GreedyAgent(), names=("onnx", "greedy"),
+    )
+    stats = report["policy_metrics"]["onnx"]
+    games = [game for game in report["game_telemetry"] if game["policy"] == "onnx"]
+    visits = [sum(result.visits) for result in searches]
+    total_visits = sum(visits)
+    assert len(games) == 2
+    assert 0 in visits and total_visits > 0
+    assert sum(game["search_simulations"] for game in games) == total_visits
+    decisions = sum(game["decisions"] for game in games)
+    assert stats["gumbel_trigger_rate"] == len(searches) / decisions
+    assert stats["system2_trigger_rate"] == stats["endgame_trigger_rate"]
+    assert stats["trigger_reasons"]["gate:always"] == len(searches)
+    assert stats["mean_search_depth"] == pytest.approx(
+        sum(result.mean_depth * count for result, count in zip(searches, visits, strict=True)) / total_visits
+    )
+    assert stats["max_search_depth"] == max(result.max_depth for result in searches) > 0
 
 
 def test_dominant_stop_preserves_selected_action_and_virtual_waves_save_rounds(backend):

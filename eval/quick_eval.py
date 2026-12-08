@@ -47,6 +47,10 @@ def quick_eval(
         raise ValueError("parallel game count must be positive")
     if search_rng not in ("mt19937", "xoshiro") or (search_rng == "xoshiro" and backend is None):
         raise ValueError("xoshiro search requires the Rust backend")
+    if unpadding and (backend is None or not hasattr(backend.module, "encode_batch_into")):
+        raise ValueError("--unpadding requires the current Rust backend")
+    if unpadding and (compile_model or double_buffer or inference_batch < 1):
+        raise ValueError("--unpadding requires a positive inference batch and is incompatible with compilation and double buffering")
     if backend is not None and not hasattr(backend.module.NativeObservation, "solve_endgame"):
         raise RuntimeError(_NATIVE_UPGRADE)
     scores = {first: 0, second: 0}
@@ -67,6 +71,12 @@ def quick_eval(
             for contender_seat in range(2):
                 world = (WorldState.new(catalog, seed=board_seed) if backend is None else backend.world(board_seed))
                 policies = [contender(policy_seed), opponent(policy_seed)]
+                if unpadding:
+                    networks = [getattr(policy, "neural", policy) for policy in policies]
+                    torch_policies = [agent for agent in networks if hasattr(agent, "predict_batch")]
+                    if not torch_policies or any(not agent.model.config.color_entities or agent.model.config.plan is not None
+                                                 for agent in torch_policies):
+                        raise ValueError("--unpadding requires PyTorch Color-Attention without plan tokens")
                 if contender_seat:
                     policies.reverse()
                 labels = (second, first) if contender_seat else (first, second)
@@ -288,7 +298,7 @@ def main() -> None:
     parser.add_argument("--wave-samples", type=int, default=1)
     parser.add_argument("--dominant-stop", action="store_true", help="Stop when the selected action is provably fixed")
     parser.add_argument("--compile", action="store_true", help="Compile fixed-width CUDA leaf inference")
-    parser.add_argument("--unpadding", action="store_true", help="Run Color-Attention on present entities only")
+    parser.add_argument("--unpadding", action="store_true", help="Pack PyTorch Color-Attention entities for roots and search leaves")
     parser.add_argument("--inference-batch", type=int, default=256)
     parser.add_argument("--onnx-physics", action=argparse.BooleanOptionalAction, default=None,
                         help="Override the physics feature setting for an exported ONNX model")
@@ -368,11 +378,14 @@ def main() -> None:
                    parallel_games=args.parallel_games, double_buffer=args.double_buffer, search_rng=args.search_rng,
                    compile_model=args.compile, unpadding=args.unpadding, inference_batch=args.inference_batch,
                    evaluator_cache=evaluator_cache)
-    if args.warmup_games:
-        quick_eval(catalog, args.warmup_games, args.seed ^ 0x974DA23, **options)
-        if backend is not None and backend.profile is not None:
-            backend.profile.clear()
-    report = quick_eval(catalog, args.games, args.seed, **options)
+    try:
+        if args.warmup_games:
+            quick_eval(catalog, args.warmup_games, args.seed ^ 0x974DA23, **options)
+            if backend is not None and backend.profile is not None:
+                backend.profile.clear()
+        report = quick_eval(catalog, args.games, args.seed, **options)
+    except ValueError as error:
+        parser.error(str(error))
     if args.warmup_games:
         report["warmup_games"] = args.warmup_games
     report["catalog"] = source

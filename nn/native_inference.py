@@ -225,14 +225,24 @@ class LeafEvaluator:
         self.masks = torch.empty((capacity, ACTION_COUNT), dtype=torch.bool, pin_memory=pinned)
         self.token_view = self.tokens.numpy()
         self.mask_view = self.masks.numpy()
-        self.output = torch.empty(capacity * (ACTION_COUNT + 1), dtype=torch.float32, pin_memory=pinned)
+        output_width = ACTION_COUNT + 1 + (2 * len(HORIZONS) + 1 if unpadding else 0)
+        self.output = torch.empty(capacity * output_width, dtype=torch.float32, pin_memory=pinned)
         self.device_tokens = torch.empty_like(self.tokens, device=agent.device) if pinned else self.tokens
         self.device_masks = torch.empty_like(self.masks, device=agent.device) if pinned else self.masks
         self.inference_rows = 0
         self.valid_rows = 0
 
-    @torch.inference_mode()
     def evaluate(self, count):
+        return tuple(head.numpy() for head in self._evaluate(count, root=False))
+
+    def evaluate_root(self, count):
+        """Return all heads from the unpadded model as views of the host buffer."""
+        if not self.unpadding:
+            raise ValueError("buffered root inference requires unpadding")
+        return Prediction(*self._evaluate(count, root=True))
+
+    @torch.inference_mode()
+    def _evaluate(self, count, *, root):
         if not 0 < count <= self.capacity:
             raise ValueError("inference row count is outside the buffer")
         width = self.capacity if self.fixed else count
@@ -246,29 +256,31 @@ class LeafEvaluator:
         with torch.autocast(self.agent.device.type, dtype=torch.bfloat16, enabled=self.agent.amp,
                             cache_enabled=False):
             if self.unpadding:
-                logits, values = self._unpadded(x, masks, width)
+                heads = self._unpadded(x, masks, width, root=root)
             else:
-                prediction = self.compiled(x, masks)
-                logits, values = prediction.logits, prediction.value
+                heads = self.compiled(x, masks)[:2]
+        live = tuple(head[:count] for head in heads)
+        sizes = [head.numel() for head in live]
+        output = self.output[:sum(sizes)]
         # A single blocking copy also fences reuse of the pinned inputs.
-        output = self.output[:count * (ACTION_COUNT + 1)]
-        output.copy_(torch.cat((logits[:count].flatten(), values[:count])), non_blocking=False)
+        output.copy_(torch.cat(tuple(head.flatten() for head in live)), non_blocking=False)
         self.inference_rows += width
         self.valid_rows += count
-        split = count * ACTION_COUNT
-        return output[:split].reshape(count, ACTION_COUNT).numpy(), output[split:].numpy()
+        return tuple(part.view_as(head) for part, head in zip(output.split(sizes), live, strict=True))
 
-    def _unpadded(self, tokens, masks, count):
+    def _unpadded(self, tokens, masks, count, *, root):
         present = self.token_view[:count, :, 0] != 0
         lengths = present.sum(axis=1)
-        logits = torch.empty((count, ACTION_COUNT), device=tokens.device)
-        values = torch.empty(count, device=tokens.device)
+        heads = None
         for length in np.unique(lengths):
             subset = np.flatnonzero(lengths == length)
             compact = np.nonzero(present[subset])[1].reshape(len(subset), length)
             rows = torch.from_numpy(subset).to(tokens.device)
             indices = torch.from_numpy(compact).to(tokens.device)
             prediction = self.agent.model.forward_unpadded(tokens[rows], masks[rows], indices)
-            logits.index_copy_(0, rows, prediction.logits)
-            values.index_copy_(0, rows, prediction.value)
-        return logits, values
+            selected = prediction if root else prediction[:2]
+            if heads is None:
+                heads = tuple(head.new_empty((count, *head.shape[1:])) for head in selected)
+            for head, batch in zip(heads, selected, strict=True):
+                head.index_copy_(0, rows, batch)
+        return heads

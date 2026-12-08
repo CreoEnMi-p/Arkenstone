@@ -1,5 +1,6 @@
 """CPU inference for the standard two-output ONNX export."""
 
+from collections import Counter
 from random import Random
 from types import SimpleNamespace
 
@@ -61,16 +62,26 @@ class OnnxAgent:
         self.endgame = endgame
         self.wave_samples = wave_samples
         self.dominant_stop = dominant_stop
+        self.telemetry: Counter[str] = Counter()
+
+    def _record_endgame(self, reason):
+        self.telemetry.update(("endgame", "system2"))
+        if reason is not None:
+            self.telemetry.update(("endgame_override", f"tactic:{reason}"))
 
     def select_action(self, obs, mask):
         from search.endgame import solve_endgame
 
         if self.search is not None:
             raise ValueError("ONNX Gumbel search requires --backend rust")
+        self.telemetry["decisions"] += 1
         if mask.bits.bit_count() == 1:
             return next(mask.actions())
-        if self.endgame and (tactic := solve_endgame(obs, mask)) is not None:
-            return tactic.action
+        if self.endgame:
+            tactic = solve_endgame(obs, mask)
+            self._record_endgame(tactic.reason if tactic is not None else None)
+            if tactic is not None:
+                return tactic.action
         config = self.evaluator.config
         tokens, masks = encode_observation(obs, mask, use_domain_physics=config.physics_enabled,
                                            color_entities=config.color_entities)
@@ -81,10 +92,14 @@ class OnnxAgent:
         from agents.neural import NeuralDecision
         from search.gumbel_native import NativeSearchRequest, native_search_batch
 
+        self.telemetry["decisions"] += 1
         if mask.bits.bit_count() == 1:
             return next(mask.actions())
-        if self.endgame and (tactic := position.solve_endgame(mask.bits)) is not None:
-            return tactic[0]
+        if self.endgame:
+            tactic = position.solve_endgame(mask.bits)
+            self._record_endgame(tactic[1] if tactic is not None else None)
+            if tactic is not None:
+                return tactic[0]
         config = self.evaluator.config
         tokens, masks = backend.encode([position], [mask], config.physics_enabled, color_entities=config.color_entities)
         logits, values = self.evaluator.predict(tokens, masks)
@@ -97,4 +112,11 @@ class OnnxAgent:
         request = NativeSearchRequest(mask, decision, self.rng, self.search, rng)
         result = native_search_batch(backend, [position], [request], self, telemetry,
                                      evaluator=self.evaluator, **schedule)[0]
+        if not self.endgame:
+            self.telemetry["system2"] += 1
+        self.telemetry.update(("gumbel", "gate:always"))
+        simulations = sum(result.visits)
+        self.telemetry["search_simulations"] += simulations
+        self.telemetry["search_depth_sum"] += result.mean_depth * simulations
+        self.telemetry["max_search_depth"] = max(self.telemetry["max_search_depth"], result.max_depth)
         return result.action
