@@ -86,6 +86,7 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
                       backend.encode(positions, [r.mask for r in group], agent.model.config.physics_enabled,
                                      color_entities=agent.model.config.color_entities))
             prediction = measured(backend.profile, "root_inference_wall", evaluator.predict_root, *inputs)
+            telemetry["root_inference_rows"] += evaluator.batch_width(len(group))
         elif encoded:
             prediction = agent.predict_batch(*batch_inputs(group))
         else:
@@ -181,8 +182,9 @@ def _collect(pool, model, args, search, rng, *, evaluator=None, signals=Signals(
                                 max(1, telemetry["leaf_batches"]),
         "max_inference_batch": telemetry["max_inference_batch"] or telemetry["max_leaf_batch"],
         "mean_depth": telemetry["depth_sum"] / max(1, telemetry["simulations"]),
-        "padding_fraction": max(0, telemetry["inference_rows"] - telemetry["leaf_rows"]) /
-                            max(1, telemetry["inference_rows"]),
+        "padding_fraction": (max(0, telemetry["inference_rows"] - telemetry["leaf_rows"])
+                             + max(0, telemetry["root_inference_rows"] - telemetry["root_rows"])) /
+                            max(1, telemetry["inference_rows"] + telemetry["root_inference_rows"]),
         **({"profile_ns": {name: value for name, value in profile.items() if name != "unpack_count"},
             "actor_observations_unpacked": profile["unpack_count"]} if profile is not None else {}),
     }

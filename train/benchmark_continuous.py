@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 from pathlib import Path
 from random import Random
+from time import perf_counter
 
 import torch
 
@@ -98,16 +99,25 @@ def main(argv=None):
         rng = Random(seed)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
-        if args.pool_slots:
-            with ReplayRing(8192) as replay:
-                return self_play_pool(backend, runtime, _game_specs(settings, rng), settings, search, replay,
-                                      on_game=completed if measured else None)
-        with NativeGames(backend, args.num_workers, physics=model.config.physics_enabled,
-                         color_entities=model.config.color_entities) as pool:
-            _episodes, result = _collect(pool, model, settings, search, rng, evaluator=scorer)
-            if device.type == "cuda":
-                result["peak_cuda_bytes"] = torch.cuda.max_memory_reserved(device)
-            return result
+        started = perf_counter()
+        with ReplayRing(8192) as replay:
+            if args.pool_slots:
+                result = self_play_pool(backend, runtime, _game_specs(settings, rng), settings, search, replay,
+                                        on_game=completed if measured else None)
+            else:
+                with NativeGames(backend, args.num_workers, physics=model.config.physics_enabled,
+                                 color_entities=model.config.color_entities) as pool:
+                    episodes, result = _collect(pool, model, settings, search, rng, evaluator=scorer)
+                    for episode in episodes:
+                        replay.append(*episode)
+        elapsed = perf_counter() - started
+        result.update(seconds=elapsed, games_per_second=result["games"] / elapsed,
+                      games_per_minute=60 * result["games"] / elapsed,
+                      positions_per_second=result["positions"] / elapsed,
+                      simulations_per_second=result["simulations"] / elapsed)
+        if device.type == "cuda":
+            result["peak_cuda_bytes"] = torch.cuda.max_memory_reserved(device)
+        return result
 
     if args.warmup_games:
         run(args.warmup_games, args.seed ^ 0x974DA23, measured=False)

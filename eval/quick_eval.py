@@ -34,6 +34,7 @@ def quick_eval(
     names: tuple[str, str] = ("greedy", "random"),
     backend=None, parallel_games: int = 1, double_buffer: bool = False, search_rng: str = "mt19937",
     compile_model: bool = False, unpadding: bool = False, inference_batch: int = 256,
+    evaluator_cache: dict | None = None,
 ) -> dict:
     if games < 2 or games % 2:
         raise ValueError("paired evaluation needs a positive even number of games")
@@ -57,7 +58,7 @@ def quick_eval(
     latencies = {first: [], second: []}
     telemetry = {first: Counter(), second: Counter()}
     search_batches = Counter()
-    evaluators = {}
+    evaluators = {} if evaluator_cache is None else evaluator_cache
     game_telemetry = []
     game_results = []
     def matches():
@@ -269,6 +270,7 @@ def main() -> None:
     add_backend_arg(parser)
     parser.add_argument("--games", type=int, default=200)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--warmup-games", type=int, default=0, help="Run separate paired games before timing")
     parser.add_argument("--feature-samples", type=int, default=0)
     parser.add_argument("--output", type=Path)
     policies = ("random", "greedy", "mlp", "entity_attention", "color_attention", "hybrid", "onnx")
@@ -315,6 +317,8 @@ def main() -> None:
         parser.error("--feature-samples must be >= 0")
     if args.games < 2 or args.games % 2:
         parser.error("--games must be a positive even number")
+    if args.warmup_games < 0 or args.warmup_games % 2:
+        parser.error("--warmup-games must be a nonnegative even number")
     if args.threads < 1:
         parser.error("--threads must be positive")
     if args.parallel_games < 1:
@@ -359,10 +363,18 @@ def main() -> None:
     names = (args.agent_a, args.agent_b)
     if names[0] == names[1]:
         names = (f"{names[0]}_a", f"{names[1]}_b")
-    report = quick_eval(catalog, args.games, args.seed, contender=contender, opponent=opponent, names=names,
-                        backend=backend, parallel_games=args.parallel_games, double_buffer=args.double_buffer,
-                        search_rng=args.search_rng, compile_model=args.compile, unpadding=args.unpadding,
-                        inference_batch=args.inference_batch)
+    evaluator_cache = {}
+    options = dict(contender=contender, opponent=opponent, names=names, backend=backend,
+                   parallel_games=args.parallel_games, double_buffer=args.double_buffer, search_rng=args.search_rng,
+                   compile_model=args.compile, unpadding=args.unpadding, inference_batch=args.inference_batch,
+                   evaluator_cache=evaluator_cache)
+    if args.warmup_games:
+        quick_eval(catalog, args.warmup_games, args.seed ^ 0x974DA23, **options)
+        if backend is not None and backend.profile is not None:
+            backend.profile.clear()
+    report = quick_eval(catalog, args.games, args.seed, **options)
+    if args.warmup_games:
+        report["warmup_games"] = args.warmup_games
     report["catalog"] = source
     report["backend"] = "rust" if backend is not None else "python"
     report["parallel_games"] = args.parallel_games
