@@ -28,8 +28,7 @@ def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False):
         rows = [cases[index] for index, _ in group]
         config = scorer.model.config
         guided = any(isinstance(policy, HybridAgent) and policy.search.plan_prior_weight for policy, *_ in rows)
-        python = (backend is None or config.plan is not None or guided
-                  or (config.color_entities and not backend.supports_color_entities))
+        python = backend is None or config.plan is not None or guided
         if python:
             prediction = scorer.predict_observations([(obs, mask) for _, obs, mask, _ in rows])
         else:

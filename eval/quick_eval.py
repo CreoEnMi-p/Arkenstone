@@ -185,13 +185,14 @@ def benchmark_features(catalog: Catalog, seed: int, samples: int, backend=None) 
 
 
 def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace, parser: argparse.ArgumentParser,
-                    *, plan_weight: float = 0.0):
+                    *, plan_weight: float = 0.0) -> tuple[AgentFactory, bool]:
     if plan_weight and name != "hybrid":
         parser.error("a plan prior weight requires a hybrid agent")
     if name in ("random", "greedy"):
         if checkpoint is not None:
             parser.error(f"{name} does not take a checkpoint")
-        return RandomAgent if name == "random" else lambda seed: GreedyAgent()
+        factory = RandomAgent if name == "random" else lambda seed: GreedyAgent()
+        return factory, False
     if checkpoint is None:
         parser.error(f"{name} requires a checkpoint")
 
@@ -216,9 +217,13 @@ def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace
                               auto_candidates=args.auto_candidates, determinization_pool=args.determinization_pool)
         gate = GateConfig(args.gate_entropy, args.gate_confidence, args.gate_threat_score,
                           args.gate_threat_probability, args.gate_disagreement)
-        return lambda seed: HybridAgent(NeuralAgent(model, temperature=args.temperature, seed=seed, amp=args.amp), seed=seed,
-                                        mode=args.hybrid_mode, endgame=args.endgame, search=search, gate=gate)
-    return lambda seed: NeuralAgent(model, temperature=args.temperature, seed=seed, amp=args.amp)
+        def factory(seed):
+            neural = NeuralAgent(model, temperature=args.temperature, seed=seed, amp=args.amp)
+            return HybridAgent(neural, seed=seed, mode=args.hybrid_mode, endgame=args.endgame, search=search, gate=gate)
+    else:
+        def factory(seed):
+            return NeuralAgent(model, temperature=args.temperature, seed=seed, amp=args.amp)
+    return factory, model.config.color_entities
 
 
 def main() -> None:
@@ -275,13 +280,15 @@ def main() -> None:
         if args.device != "cuda" or not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
             parser.error("--amp requires a CUDA device with BF16 support")
     catalog, source = load_catalog(args, parser)
+    contender, color_a = _policy_factory(args.agent_a, args.checkpoint_a, args, parser,
+                                         plan_weight=args.plan_prior_weight_a)
+    opponent, color_b = _policy_factory(args.agent_b, args.checkpoint_b, args, parser,
+                                        plan_weight=args.plan_prior_weight_b)
     try:
-        native = load_native(args.backend)
+        native = load_native(args.backend, color_entities=color_a or color_b)
     except RuntimeError as error:
         parser.error(str(error))
     backend = None if native is None else NativeBackend(native, catalog, args.rust_threads)
-    contender = _policy_factory(args.agent_a, args.checkpoint_a, args, parser, plan_weight=args.plan_prior_weight_a)
-    opponent = _policy_factory(args.agent_b, args.checkpoint_b, args, parser, plan_weight=args.plan_prior_weight_b)
     names = (args.agent_a, args.agent_b)
     if names[0] == names[1]:
         names = (f"{names[0]}_a", f"{names[1]}_b")

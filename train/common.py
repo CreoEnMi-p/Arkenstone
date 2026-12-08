@@ -26,7 +26,7 @@ def add_runtime_args(parser: argparse.ArgumentParser) -> None:
 def add_model_args(parser: argparse.ArgumentParser) -> None:
     architecture = parser.add_mutually_exclusive_group()
     architecture.add_argument("--arch", choices=ARCHITECTURES)
-    architecture.add_argument("--preset", choices=COLOR_PRESETS, help="Color-Attention capacity (default: compact)")
+    architecture.add_argument("--preset", choices=COLOR_PRESETS, help="Opt in to a Color-Attention capacity preset")
     parser.add_argument("--domain-physics", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--hidden", type=int)
     parser.add_argument("--d-model", type=int)
@@ -35,7 +35,7 @@ def add_model_args(parser: argparse.ArgumentParser) -> None:
 
 
 def model_config(args: argparse.Namespace) -> ModelConfig:
-    architecture = args.arch or "color_attention"
+    architecture = "color_attention" if args.preset else args.arch or "entity_attention"
     width, layers = COLOR_PRESETS[args.preset or "compact"] if architecture == "color_attention" else (128, 3)
     if args.smoke and args.preset is None:
         width, layers = 32, 1

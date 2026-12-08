@@ -6,6 +6,7 @@ torch = pytest.importorskip("torch")
 
 from engine import Action, Card, Catalog, Noble, Phase, Rules, WorldState
 from nn.checkpoints import load_checkpoint
+from train.common import model_config
 from train.data import EpisodeTrace, Timing, horizon_targets
 from train.smoke import main as smoke_main
 from train import ppo
@@ -79,3 +80,15 @@ def test_ppo_matchups_use_configured_evaluation_temperature(catalog, monkeypatch
     monkeypatch.setattr(ppo, "quick_eval", record)
     ppo._matchups(catalog, model, model, args)
     assert observed == [expected, expected, expected]
+
+
+@pytest.mark.parametrize(("flags", "expected"), [
+    ([], ("entity_attention", 128, 3)),
+    (["--arch", "color_attention"], ("color_attention", 128, 4)),
+    (["--preset", "compact"], ("color_attention", 128, 4)),
+    (["--preset", "expanded"], ("color_attention", 192, 5)),
+])
+def test_fresh_training_requires_explicit_color_opt_in(tmp_path, flags, expected):
+    _, args = ppo._parse(["--from-scratch", "--output-dir", str(tmp_path), *flags])
+    config = model_config(args)
+    assert (config.architecture, config.d_model, config.n_layers) == expected

@@ -44,14 +44,14 @@ python -m train.benchmark --device cpu --output-dir results/model-bench
 烟雾验证在 CPU 上运行 BC → PPO → 配对对战，输出 `bc.pt`、`best.pt`、`last.pt` 及 JSON 日志。`train.benchmark` 对同一组观测比较两层资源求解缓存的效果并检查输出一致性，也记录默认架构的单样本前向延迟和参数量。
 
 ```powershell
-python -m train.bc --preset compact --output-dir results/run
+python -m train.bc --output-dir results/run
 python -m train.ppo --checkpoint results/run/bc.pt --output-dir results/run
-python -m eval.quick_eval --agent-a hybrid --hybrid-mode system1 --checkpoint-a results/run/best.pt --agent-b greedy --temperature 1 --games 20 --output results/run/eval.json
+python -m eval.quick_eval --agent-a entity_attention --checkpoint-a results/run/best.pt --agent-b greedy --temperature 1 --games 20 --output results/run/eval.json
 ```
 
 BC 由带探索噪声的 Greedy 行走，由干净 Greedy 标注，按整局划分训练集和验证集。PPO 轮换训练座次，对手从当前策略镜像、历史快照和 Greedy 中采样，评测曲线记录对 Greedy 和历史快照的结果。训练内评测和 `best.pt` 默认按温度 `0` 选模，可用 `--eval-temperature` 调整。`NeuralAgent.decide()` 可返回动作概率、熵、价值、双方期限概率及终局分差估计。
 
-从头训练默认使用 Color-Attention 紧凑档，宽度 128、4 层。用 `--preset expanded` 选择宽度 192、5 层的扩容档，用 `--arch entity_attention` 运行旧主干。加载 checkpoint 时沿用里面的模型结构和观测布局。Color-Attention 共 31 个实体。银行行和 5 个颜色实体携带按等级统计的公开未见牌分布，颜色实体也负责分解拿珠、弃珠和黄金支付动作。标准 ONNX 导出与自博弈复现见 [Issue #26 实验记录](docs/issue26-color-backbone.md)。
+从头训练默认使用 Entity-Attention。用 `--arch color_attention` 或 `--preset compact` 启用宽度 128、4 层的 Color-Attention 紧凑档，用 `--preset expanded` 选择宽度 192、5 层的扩容档。加载 checkpoint 时沿用里面的模型结构和观测布局。Color-Attention 共 31 个实体。银行行和 5 个颜色实体携带按等级统计的公开未见牌分布，颜色实体也负责分解拿珠、弃珠和黄金支付动作。标准 ONNX 导出与自博弈复现见 [Issue #26 实验记录](docs/issue26-color-backbone.md)。
 
 期限以双方各自完成的玩家回合计算，支付、弃置和贵族选择沿用当前回合。已观察到首次达标时，五个期限的标签均已知。玩家在终局时仍未达标，超出其已观察回合的期限标为截尾，从 BCE 损失中屏蔽。
 
@@ -87,7 +87,7 @@ python -m pytest -q
 cargo test --manifest-path rust/Cargo.toml
 ```
 
-`train.gumbel_az` 和 `eval.quick_eval` 默认使用 `--backend auto`。扩展的 API 版本匹配时启用 Rust，缺少扩展或版本较旧时使用 Python。API 3 的 `0.3.2` 扩展新增 Color-Attention 的根与叶编码，已有安装可按上面的命令升级。`--backend rust` 要求安装匹配版本，`--backend python` 固定使用参考实现。Rust 推进微步和搜索树，依观测进行决定化，通过 Rayon 批量编码，返回连续 NumPy 张量给 PyTorch。自博弈在 Greedy 或证胜求解需要时才解包 Python 观测。
+`train.gumbel_az` 和 `eval.quick_eval` 默认使用 `--backend auto`。扩展的 API 版本匹配时启用 Rust，缺少扩展或版本较旧时使用 Python。API 3 的 `0.3.2` 扩展新增 Color-Attention 的根与叶编码，已有安装可按上面的命令升级。任一评测方需要颜色编码时，旧扩展会使 `--backend auto` 将整场评测切换到 Python，并在 JSON 中记录 `backend=python`。显式指定 Rust 时会在开局前报告升级要求。`--backend rust` 要求安装匹配版本，`--backend python` 固定使用参考实现。Rust 推进微步和搜索树，依观测进行决定化，通过 Rayon 批量编码，返回连续 NumPy 张量给 PyTorch。自博弈在 Greedy 或证胜求解需要时才解包 Python 观测。
 
 冻结权重期间，样本独立的 CUDA BF16 eval 模型复用根和叶的 CUDA Graph 及固定页缓冲。BatchNorm 等模型使用 eager 推理。启用 `--double-buffer` 时，单个 GPU 调用方通过独立的 A/B 缓冲运行推理，Rust 在传输和前向期间准备另一组搜索。每局保留独立随机流、逐波回传和回放顺序。`--rust-threads` 配置 Rayon 工作线程，`--num-workers` 控制自博弈并发。`--profile` 在自博弈日志记录准备、编码、传输、前向和 Python 接口的阶段耗时，CPU 工作线程时间与墙钟时间采用不同字段。
 
