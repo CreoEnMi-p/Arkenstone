@@ -2,7 +2,7 @@ from random import Random
 
 import pytest
 
-from engine import Action, Card, Catalog, Noble, Rules, WorldState
+from engine import Action, Card, Catalog, Noble, Phase, Rules, WorldState
 from engine.actions import MARKET_SLOTS
 from engine.state import ReservedCard
 from features.plans import PlanConfig, plan_position
@@ -105,6 +105,52 @@ def test_replans_after_opponent_reserves_fast_finish():
     world.step(Action.RESERVE_MARKET)
     alternative = _plans(world)[0].candidates[0].route
     assert alternative.cards == (1,) and alternative.first == Action.TAKE_DOUBLE and alternative.hit == 2
+
+
+@pytest.mark.parametrize("with_refill", [False, True])
+def test_pending_market_purchase_is_excluded_from_all_opponent_routes(with_refill):
+    committed = _card(0, 4, 0, (1, 0, 0, 0, 0))
+    fallback = _card(1, 4, 1, (0, 2, 0, 0, 0))
+    filler = _card(2, 0, 2)
+    refill = [_card(3, 4, 3)] if with_refill else []
+    world = _world([committed, fallback, filler], target=4, deck=refill)
+    world.players[0].tokens[0] = world.players[1].tokens[0] = 1
+    world.players[0].tokens[-1] = 1
+    world.bank[0] -= 2
+    world.bank[-1] -= 1
+    assert _plans(world)[1].candidates[0].route.hit == 1
+
+    world.step(Action.BUY_MARKET)
+    assert world.phase is Phase.CHOOSE_PAYMENT and world.market[0] == committed
+    actor, opponent = _plans(world)
+    assert actor.candidates[0].route.cards == (0,)
+    assert {option.route.first for option in actor.candidates} == set(world.legal_mask().actions())
+    assert opponent.candidates[0].route.cards == (1,) and opponent.candidates[0].route.hit == 2
+    assert opponent.candidates[0].alternative is not None
+    opponent_routes = (*opponent.frontier, *(plan.route for plan in opponent.candidates),
+                       *(plan.alternative for plan in opponent.candidates if plan.alternative is not None))
+    assert all(0 not in route.cards and 0 not in route.dependencies for route in opponent_routes)
+    assert all(route.deck_uses == (int(with_refill), 0, 0) for route in opponent_routes)
+
+
+@pytest.mark.parametrize("can_match_score", [False, True])
+def test_partial_removal_cost_requires_the_original_point_gain(can_match_score):
+    best = _card(0, 4, 0)
+    cards = [best, _card(1, 0, 1)]
+    if can_match_score:
+        cards.extend([_card(2, 4, 2, (0, 2, 0, 0, 0)),
+                      _card(3, 10, 3, (0, 0, 0, 0, 4))])
+    world = _world(cards, target=20)
+    actor, _ = _plans(world)
+    original = next(plan for plan in actor.candidates if plan.route.cards == (0,))
+    assert original.route.hit is None and original.route.turns == 1
+    assert original.key_card == 0 and original.alternative is not None
+    if can_match_score:
+        assert original.removal_turns == 1
+        assert (original.alternative.cards, original.alternative.points, original.alternative.turns) == ((2,), 4, 2)
+    else:
+        assert original.removal_turns is None
+        assert (original.alternative.cards, original.alternative.points, original.alternative.turns) == ((1,), 0, 1)
 
 
 def test_hidden_opponent_reserves_and_replacement_decks_do_not_change_observed_plans():

@@ -3,7 +3,7 @@
 Each leg constructs a legal static-market witness. The beam and the greedy
 collection policy make the reported clocks and removal costs estimates.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import lru_cache
 
 from engine import Action, ActorObservation, Card, LegalMask, Phase
@@ -96,17 +96,25 @@ class _Market:
         self.obs = obs
         self.legs = {}
         self.excluded = frozenset(excluded)
-        self.locked = (obs.payment.action - Action.BUY_MARKET
-                       if seat == obs.viewer and obs.payment is not None else None)
+        pending = obs.payment.action - Action.BUY_MARKET if obs.payment is not None else None
+        self.locked = pending if seat == obs.viewer else None
+        market = obs.market
+        deck_uses = (0,) * len(obs.deck_sizes)
+        if seat != obs.viewer and pending is not None and pending < MARKET_SLOTS:
+            # Before the opponent acts, the committed card leaves and any refill uses one deck slot.
+            market = (*market[:pending], None, *market[pending + 1:])
+            deck_uses = tuple(int(level == pending // MARKET_WIDTH and stock > 0)
+                              for level, stock in enumerate(obs.deck_sizes))
         self.player = player = obs.players[seat]
         self.gap = obs.rules.target_points - player.score
-        self.cards: tuple[Card | None, ...] = (*obs.market, *(r.card for r in player.reserves))
+        self.cards: tuple[Card | None, ...] = (*market, *(r.card for r in player.reserves))
         self.supply = tuple(a + b for a, b in zip(obs.bank, player.tokens))
         self.preference = tuple(sum(card.cost[i] for card in self.cards if card is not None)
                                 for i in range(COLOR_COUNT)) + (0,)
         self.start = Route((), 0, 0, 0 if self.gap <= 0 else None, None, player.tokens, obs.bank,
                            player.bonuses, tuple(MARKET_SLOTS + i for i in range(len(player.reserves))),
-                           sum(1 << i for i, noble in enumerate(obs.nobles) if noble is not None), _EMPTY, 0)
+                           sum(1 << i for i, noble in enumerate(obs.nobles) if noble is not None), _EMPTY, 0,
+                           deck_uses=deck_uses)
 
     def finish(self, route, tokens, first, *, slot=None, reserves=None, noble_slot=None, price=_EMPTY,
                reserved_slot=None, deck_uses=None):
@@ -284,6 +292,20 @@ def _select(routes, pareto):
             )[:PLANS_PER_PLAYER]
 
 
+def _replacement(route: Route, candidates: list[Route]) -> tuple[Route | None, int | None]:
+    if route.hit is not None:
+        # The beam sorts finishing routes by time to the game target first.
+        best = next((candidate for candidate in candidates if candidate.hit is not None), None)
+        if best is not None:
+            return best, max(0, best.hit - route.hit)
+    else:
+        best = min((candidate for candidate in candidates if candidate.points >= route.points),
+                   key=lambda candidate: candidate.turns, default=None)
+        if best is not None:
+            return best, max(0, best.turns - route.turns)
+    return next(iter(candidates), None), None
+
+
 @dataclass(frozen=True, slots=True)
 class PlanOptions:
     candidates: tuple[Plan, ...]
@@ -326,13 +348,11 @@ def plan_position(obs: ActorObservation, mask: LegalMask, config: PlanConfig,
                 severity = (2,) if fallback is None else _rank(fallback)
                 if worst is None or severity > worst:
                     key, worst = slot, severity
-            if key is not None and key not in replanned:
-                routes = market.beam(starts[seat], config, masks[seat], blocked=key)
-                replanned[key] = next(iter(routes), None)
-            alternative = replanned.get(key)
-            removal = None
-            if alternative is not None and (route.hit is None or alternative.hit is not None):
-                removal = max(0, (alternative.hit or alternative.turns) - (route.hit or route.turns))
+            alternative, removal = None, None
+            if key is not None:
+                if key not in replanned:
+                    replanned[key] = market.beam(starts[seat], config, masks[seat], blocked=key)
+                alternative, removal = _replacement(route, replanned[key])
             progress = min(1.0, route.points / max(1, market.gap))
             score = (1.0 + 1.0 / max(1, route.hit) if route.hit is not None else
                      progress + (0.25 * len(route.cards) + 0.12 * route.savings) / max(1, route.turns))
