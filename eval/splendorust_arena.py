@@ -296,7 +296,10 @@ def opponent_runtime(args):
     runtime.parent.mkdir(parents=True, exist_ok=True)
     runtime.write_bytes(b"SPREMOTE" + f"127.0.0.1:{port}\n0\n{expected}\n0\n".encode())
     argv = [sys.executable, "-m", "eval.splendorust_service", str(entry.resolve()), "--model", f"0:{model}", "--device", "cuda",
-            "--port", str(port), "--batch", "16", "--delay-ms", "0.5", "--fast-entities"]
+            "--port", str(port), "--batch", str(args.service_batch), "--delay-ms", str(args.service_delay_ms),
+            "--fast-entities"]
+    if args.cuda_graph:
+        argv.append("--capture-fixed-batch")
     with Popen(argv, stdout=PIPE, text=True, encoding="utf-8") as process:
         try:
             ready = json.loads(process.stdout.readline())
@@ -308,7 +311,8 @@ def opponent_runtime(args):
                 drain = Thread(target=drain_service, args=(process.stdout, log), daemon=True)
                 drain.start()
                 try:
-                    yield runtime, "SplendoRust public tensor service, PyTorch CUDA FP32"
+                    mode = "CUDA Graph" if args.cuda_graph else "eager"
+                    yield runtime, f"SplendoRust public tensor service, PyTorch CUDA FP32 {mode}"
                 finally:
                     if process.poll() is None:
                         process.terminate()
@@ -333,11 +337,18 @@ def main(argv=None):
     parser.add_argument("--probe", action="store_true")
     parser.add_argument("--cuda-service", type=Path, help="Pinned SplendoRust checkout for its local inference service")
     parser.add_argument("--torch-weights", type=Path, help="Decompressed official runtime checkpoint for the service")
+    parser.add_argument("--cuda-graph", action="store_true", help="Replay fixed-size opponent inference batches")
+    parser.add_argument("--service-batch", type=int, default=16)
+    parser.add_argument("--service-delay-ms", type=float, default=0.5)
     args = parser.parse_args(argv)
     if args.opponent_simulations is None:
         args.opponent_simulations = args.simulations
     if min(args.pairs, args.batch_pairs, args.threads, args.simulations, args.opponent_simulations) < 1:
         parser.error("expected positive counts")
+    if args.service_batch < 1 or args.service_delay_ms < 0:
+        parser.error("expected a positive service batch size and nonnegative batching delay")
+    if args.cuda_graph and args.cuda_service is None:
+        parser.error("--cuda-graph requires the local CUDA service")
     if (args.cuda_service is None) != (args.torch_weights is None):
         parser.error("--cuda-service and --torch-weights must be supplied together")
     if digest(args.weights) != "57f6e227f8ac0382b7fa67dba6b58ec6663d1f635c7b9f583937867cd6692deb":
@@ -359,6 +370,8 @@ def main(argv=None):
                                        "fpu_reduction": 0.02965}
         if args.torch_weights:
             metadata["opponent_torch_weights_sha256"] = digest(args.torch_weights)
+            metadata["service_batch"] = args.service_batch
+            metadata["service_delay_ms"] = args.service_delay_ms
         with Popen([str(args.worker.resolve()), str(runtime.resolve()), str(args.opponent_simulations), str(args.threads)],
                    stdin=PIPE, stdout=PIPE, text=True, encoding="utf-8") as process:
             try:
