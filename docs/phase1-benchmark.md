@@ -39,6 +39,8 @@ Greedy 与 Random 在种子 `40090…40094` 交换座次完成 **10 局、578 �
 
 ## 复现
 
+交付分支通过 `cargo test --locked --manifest-path rust/Cargo.toml` 的 9 项测试和 `pytest` 的 200 项测试。Python 全量运行包含 Splendor-Ref、历史 V1、ONNX 和 CUDA 编译路径。
+
 汇总见 [phase1-benchmark.json](phase1-benchmark.json)。逐局种子、座次、比分和回合数由下列命令写到本地 `results/phase1/internal.json`。命令从 Arkenstone 根目录运行，内部赛使用已安装当前项目 Rust 扩展的 CUDA Python 环境。
 
 ```powershell

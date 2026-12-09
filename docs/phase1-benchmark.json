@@ -1,6 +1,12 @@
 {
   "issue": 40,
   "instruction_url": "https://github.com/CreoEnMi-p/Arkenstone/issues/40#issuecomment-7549875733",
+  "verification": {
+    "cargo_passed": 9,
+    "pytest_passed": 200,
+    "pytest_skipped": 0,
+    "pytest_failed": 0
+  },
   "internal": {
     "game_records": "results/phase1/internal.json",
     "rules": "Arkenstone standard, two players",
