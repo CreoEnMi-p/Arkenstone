@@ -15,7 +15,7 @@ from agents.neural import NeuralAgent
 from engine.catalog_cli import load_catalog
 from nn.checkpoints import load_checkpoint, save_checkpoint
 from nn.models import Prediction
-from search.cli import add_search_tuning_args
+from search.cli import add_search_tuning_args, search_tuning
 from search.gumbel import SearchConfig
 
 from .common import add_runtime_args, argument_metadata, auxiliary_losses, configure_runtime, write_json
@@ -125,9 +125,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("search-value-weight must be in [0, 1]")
     try:
         search = SearchConfig(args.simulations, args.search_depth, value_weight=args.value_weight,
-                              gumbel_scale=args.gumbel_scale, q_norm=args.q_norm, c_scale=args.c_scale,
-                              candidates=args.candidates, auto_candidates=args.auto_candidates,
-                              determinization_pool=args.determinization_pool)
+                              gumbel_scale=args.gumbel_scale, q_norm=args.q_norm, **search_tuning(args))
     except ValueError as error:
         parser.error(str(error))
     device = configure_runtime(args, parser)

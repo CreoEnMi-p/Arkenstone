@@ -361,7 +361,10 @@ impl Game {
             self.deep = self.rng[actor].as_mut().unwrap().uniform() < settings.deep_fraction;
             let tactic = if mask.count_ones() == 1 {
                 actions(mask).next()
-            } else if settings.endgame && endgame::proven_candidate(&obs) {
+            } else if settings.endgame
+                && !settings.deep.endgame_solver
+                && endgame::proven_candidate(&obs)
+            {
                 endgame::solve(&obs, mask, true)?.map(|(action, _)| action)
             } else {
                 None

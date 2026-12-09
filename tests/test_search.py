@@ -17,6 +17,7 @@ import search.gumbel as mcts
 from search.endgame import solve_endgame
 from search.gate import GateConfig, trigger_reasons
 from search.gumbel import SearchConfig, gumbel_search
+from search.gumbel_native import NativeSearchRequest, native_search_batch
 
 
 @pytest.fixture(autouse=True)
@@ -108,6 +109,62 @@ def test_reserving_a_public_card_blocks_the_opponents_final_purchase():
     assert solve_endgame(world.get_observation(0), world.legal_mask(), proven_only=True) is None
     world.step(tactic.action)
     assert not world.legal_mask()[Action.BUY_MARKET]
+
+
+@pytest.mark.parametrize("v1", [False, True])
+@pytest.mark.parametrize("scenario", ["win", "draw", "tiebreak", "refill", "defend", "two_turns"])
+def test_root_endgame_solver_respects_final_reply_and_legal_mask(v1, scenario):
+    if scenario == "defend":
+        target = _card(1, 3, (0, 0, 0, 2, 0))
+        world = _position([target], (10, 13))
+        world.players[1].tokens[3] = 2
+        world.bank[3] -= 2
+        expected = (Action.RESERVE_MARKET, "block_purchase")
+    elif scenario == "refill":
+        winner, refutation = _card(1, 1), _card(2, 5)
+        fillers = [_card(i, 0, (12,) * 5) for i in range(3, 6)]
+        world = _position([winner, refutation, *fillers], (14, 14))
+        world.market[:4] = [winner, *fillers]
+        world.decks[0][:] = [refutation]
+        expected = None
+    elif scenario in ("draw", "tiebreak"):
+        card, claimed, extra = _card(1, 1), _card(2, 15), _card(3, 0)
+        world = _position([card, claimed, extra], (14, 15), first=1)
+        world.players[1].purchased[:] = [claimed] if scenario == "draw" else [claimed, extra]
+        world.market[:4] = [card, None, extra if scenario == "draw" else None, None]
+        expected = (Action.BUY_MARKET, "block_purchase" if scenario == "draw" else "forced_win")
+    elif scenario == "two_turns":
+        card = _card(1, 3, (1, 0, 0, 0, 0))
+        world = _position([card], (12, 10), first=1)
+        world.market[0] = None
+        world.players[0].reserves.append(ReservedCard(card, True))
+        expected = (next(i for i, colors in enumerate(TAKE_SETS) if len(colors) == 3 and 0 in colors), "forced_two_turns")
+    else:
+        small, big = _card(1, 1), _card(2, 3)
+        world = _position([small, big], (14, 13), first=1)
+        world.market[:4] = [small, big, None, None]
+        expected = (Action.BUY_MARKET + 1, "forced_win")
+    world.rules = replace(world.rules, splendor_zero_v1=v1)
+    mask = world.legal_mask()
+    obs = world.get_observation(0)
+    neural = _agent()
+    policy = neural.decide(obs, mask)
+    config = SearchConfig(16, endgame_solver=True)
+    result = gumbel_search(obs, mask, policy, neural, Random(74), config)
+    assert result.solver_attempted and mask[result.action]
+    assert (None if result.tactic is None else (result.action, result.tactic)) == expected
+    assert sum(result.visits) == (0 if expected else config.simulations)
+    assert all(result.probabilities[i] == result.visits[i] == 0 for i in range(ACTION_COUNT) if not mask[i])
+    if not v1:
+        native = NativeBackend(load_native("rust"), obs.catalog)
+        actual = native_search_batch(native, [native.pack(obs)],
+                                     [NativeSearchRequest(mask, policy, Random(74), config)], neural)[0]
+        assert actual.solver_attempted and mask[actual.action]
+        assert (None if actual.tactic is None else (actual.action, actual.tactic)) == expected
+        assert sum(actual.visits) == sum(result.visits)
+    if scenario in ("draw", "tiebreak"):
+        world.step(result.action)
+        assert world.winners == (() if scenario == "draw" else (0,))
 
 
 def test_taking_last_needed_gem_blocks_a_two_turn_public_race():

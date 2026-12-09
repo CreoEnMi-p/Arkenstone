@@ -112,7 +112,18 @@ def private_finish_cards(obs: ActorObservation) -> tuple[Card, ...]:
                  and player.score + reserve.card.points >= obs.rules.target_points)
 
 
-def solve_endgame(obs: ActorObservation, mask: LegalMask, *, proven_only: bool = False) -> Tactic | None:
+def endgame_candidate(obs: ActorObservation) -> bool:
+    return max(player.score for player in obs.players) >= obs.rules.target_points - 3
+
+
+def root_tactic(obs: ActorObservation, mask: LegalMask) -> tuple[bool, Tactic | None]:
+    if not endgame_candidate(obs):
+        return False, None
+    return True, solve_endgame(obs, mask, root_solver=True)
+
+
+def solve_endgame(obs: ActorObservation, mask: LegalMask, *, proven_only: bool = False,
+                  root_solver: bool = False) -> Tactic | None:
     """Prove a current-turn win, or block a visible score threat if a reply exists.
 
     A win from first seat requires beating every affordable final reply, including
@@ -125,6 +136,7 @@ def solve_endgame(obs: ActorObservation, mask: LegalMask, *, proven_only: bool =
     player = obs.players[actor]
     target = obs.rules.target_points
     world = WorldState.sample(obs, Random(0))
+    best_win = None
     for action in actions:
         if obs.phase is Phase.MAIN_ACTION and (
             player.score + _noble_gain(obs, player) < target
@@ -132,13 +144,18 @@ def solve_endgame(obs: ActorObservation, mask: LegalMask, *, proven_only: bool =
         ):
             continue
         for after in _project(world, action):
-            if after.winners == (actor,):
-                return Tactic(action, "forced_win")
             me = after.players[actor]
+            win = after.winners == (actor,) and (me.score >= target or not root_solver)
             if after.winners is None and me.score >= target and actor == obs.first_player:
                 reply = _opponent_ceiling(after, unseen, _refill_slot(obs, action), hidden=True)
-                if _key(me) > reply:
+                win = _key(me) > reply
+            if win:
+                if not root_solver:
                     return Tactic(action, "forced_win")
+                candidate = (_key(me), -action)
+                best_win = candidate if best_win is None else max(best_win, candidate)
+    if best_win is not None:
+        return Tactic(-best_win[1], "forced_win")
 
     private_finishes = private_finish_cards(obs)
     if private_finishes and obs.phase in (Phase.MAIN_ACTION, Phase.DISCARD_GEMS, Phase.CHOOSE_NOBLE):
@@ -167,14 +184,18 @@ def solve_endgame(obs: ActorObservation, mask: LegalMask, *, proven_only: bool =
     ) and not any(r.card is not None for r in opponent.reserves):
         return None
     turn_limit = 1 if _imminent(obs, _opponent_ceiling(obs, unseen, None, hidden=False)) else 2
-    if turn_limit == 2 and not _imminent(obs, _opponent_ceiling(obs, unseen, None, hidden=False, turns=2)):
+    if turn_limit == 2 and (root_solver or not _imminent(
+        obs, _opponent_ceiling(obs, unseen, None, hidden=False, turns=2),
+    )):
         return None
     # Buy or reserve public targets before considering equivalent gem actions.
     ordered = sorted(actions, key=lambda action: (not Action.BUY_MARKET <= action < Action.RESERVE_DECK, action))
     for action in ordered:
         for after in _project(world, action):
+            if root_solver and after.winners == ():
+                return Tactic(action, "block_purchase")
             if after.winners is None and not _imminent(after, _opponent_ceiling(
-                after, unseen, _refill_slot(obs, action), hidden=False, turns=turn_limit,
+                after, unseen, _refill_slot(obs, action), hidden=root_solver, turns=turn_limit,
             )):
                 return Tactic(action, "block_purchase" if turn_limit == 1 else "block_race")
     return None

@@ -21,7 +21,7 @@ from engine.catalog_cli import add_catalog_args, load_catalog
 from engine.native import NativeBackend, add_backend_arg, load_native
 from eval.batch import choose_batch
 from features.entities import extract_features
-from search.cli import add_search_tuning_args
+from search.cli import add_search_tuning_args, search_tuning
 
 MAX_STEPS_PER_GAME = 2048
 _NATIVE_UPGRADE = "Rebuild the Rust backend with python -m pip install --force-reinstall --no-deps ./rust"
@@ -65,12 +65,26 @@ def quick_eval(
     evaluators = {} if evaluator_cache is None else evaluator_cache
     game_telemetry = []
     game_results = []
+    def step(world, policies, action):
+        world.step(action)
+        for policy in policies:
+            if (reuse := getattr(policy, "reuse", None)) is not None:
+                reuse.record(action)
+
     def matches():
         for _ in range(games // 2):
             board_seed, policy_seed = random.getrandbits(64), random.getrandbits(64)
             for contender_seat in range(2):
                 world = (WorldState.new(catalog, seed=board_seed) if backend is None else backend.world(board_seed))
                 policies = [contender(policy_seed), opponent(policy_seed)]
+                if any(getattr(policy, "reuse", None) is not None for policy in policies):
+                    if backend is None or not hasattr(backend.module.SearchBatch, "take_reuse"):
+                        raise ValueError("tree reuse requires the current Rust backend")
+                    if any(getattr(policy, "reuse", None) is not None and (
+                        policy.search.plan_prior_weight
+                        or getattr(getattr(policy, "neural", policy).model.config, "plan", None) is not None
+                    ) for policy in policies):
+                        raise ValueError("tree reuse requires native search without plan tokens")
                 if unpadding:
                     networks = [getattr(policy, "neural", policy) for policy in policies]
                     torch_policies = [agent for agent in networks if hasattr(agent, "predict_batch")]
@@ -85,6 +99,7 @@ def quick_eval(
     scheduled = matches()
     while group := list(islice(scheduled, parallel_games)):
         active = [True] * len(group)
+        game_policy_ns = Counter()
         for _ in range(MAX_STEPS_PER_GAME):
             start = perf_counter_ns()
             live = [spec for spec, running in zip(group, active, strict=True) if running]
@@ -106,9 +121,11 @@ def quick_eval(
             # The runner receives the wave's actions together, including when
             # only some of its policies trigger a search.
             latency = selected - ready
-            for (_, _, world, _, labels), action in zip(live, actions, strict=True):
-                latencies[labels[world.active_player]].append(latency)
-                world.step(action)
+            for (board_seed, seat, world, policies, labels), action in zip(live, actions, strict=True):
+                actor = world.active_player
+                latencies[labels[actor]].append(latency)
+                game_policy_ns[board_seed, seat, actor] += latency
+                step(world, policies, action)
             engine_ns += ready - start + perf_counter_ns() - selected
             policy_ns += latency
             decision_ns += latency * len(live)
@@ -133,9 +150,12 @@ def quick_eval(
             scores[first] += world.scores[contender_seat]
             scores[second] += world.scores[1 - contender_seat]
             turns += world.turn
-            for label, policy in zip(labels, policies):
+            for actor, (label, policy) in enumerate(zip(labels, policies, strict=True)):
                 counts = getattr(policy, "telemetry", None)
                 if counts is not None:
+                    counts = counts.copy()
+                    counts.update(policy_ns=game_policy_ns[board_seed, contender_seat, actor],
+                                  player_turns=(world.turn + 1 - actor) // 2)
                     maximum = max(telemetry[label]["max_search_depth"], counts["max_search_depth"])
                     telemetry[label].update(counts)
                     telemetry[label]["max_search_depth"] = maximum
@@ -157,6 +177,9 @@ def quick_eval(
             "gumbel_trigger_rate": counts["gumbel"] / total,
             "mean_search_depth": counts["search_depth_sum"] / max(1, counts["search_simulations"]),
             "max_search_depth": counts.get("max_search_depth", 0),
+            "tree_reuse_hit_rate": counts["tree_reuse_hits"] / max(1, counts["tree_reuse_searches"]),
+            "policy_s_per_turn": (counts["policy_ns"] / counts["player_turns"] / 1e9
+                                  if counts["player_turns"] else sum(timings) * 2 / turns / 1e9),
             "trigger_reasons": {key: count for key, count in counts.items() if key.startswith(("gate:", "tactic:"))},
         }
 
@@ -212,11 +235,10 @@ def benchmark_features(catalog: Catalog, seed: int, samples: int, backend=None) 
 def _search_config(args, plan_weight=0.0):
     from search.gumbel import SearchConfig
 
-    return SearchConfig(args.simulations, args.search_depth, candidates=args.candidates,
+    return SearchConfig(args.simulations, args.search_depth, **search_tuning(args),
                         turn_depth=args.turn_depth, value_weight=args.value_weight,
                         gumbel_scale=args.gumbel_scale, q_norm=args.q_norm,
-                        c_visit=args.c_visit, c_scale=args.c_scale, plan_prior_weight=plan_weight,
-                        auto_candidates=args.auto_candidates, determinization_pool=args.determinization_pool)
+                        c_visit=args.c_visit, plan_prior_weight=plan_weight)
 
 
 def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace, parser: argparse.ArgumentParser,
@@ -238,6 +260,9 @@ def _policy_factory(name: str, checkpoint: Path | None, args: argparse.Namespace
             parser.error("ONNX evaluation requires CPU and temperature 0")
         if args.simulations and args.backend == "python":
             parser.error("ONNX search requires Rust. Use --simulations 0 for a policy-only evaluation")
+        if not args.simulations and any((args.progressive_widening, args.tree_reuse, args.endgame_solver,
+                                         args.determinization_pool, args.c_scale != 1.0)):
+            parser.error("ONNX search tuning requires positive --simulations")
         try:
             evaluator = OnnxCpuEvaluator(checkpoint, threads=args.threads, physics=args.onnx_physics)
             search = _search_config(args) if args.simulations else None
@@ -310,7 +335,7 @@ def main() -> None:
     parser.add_argument("--search-depth", type=int, help="Legacy depth cap in micro-steps")
     parser.add_argument("--turn-depth", type=int, help="Depth cap in completed player turns")
     parser.add_argument("--c-visit", type=float, default=50.0)
-    add_search_tuning_args(parser)
+    add_search_tuning_args(parser, reuse=True)
     for seat in ("a", "b"):
         parser.add_argument(f"--plan-prior-weight-{seat}", type=float, default=0.0,
                             help="Deprecated static search-prior experiment")
@@ -323,6 +348,14 @@ def main() -> None:
     parser.add_argument("--gate-threat-probability", type=float, default=0.75)
     parser.add_argument("--gate-disagreement", type=float, default=0.15)
     args = parser.parse_args()
+    names = (args.agent_a, args.agent_b)
+    has_search = ("hybrid" in names and args.hybrid_mode in ("gated", "always")) or (
+        "onnx" in names and args.simulations > 0
+    )
+    if (args.tree_reuse or args.progressive_widening) and not has_search:
+        parser.error("tree reuse and progressive widening require an agent running search")
+    if args.endgame_solver and not (has_search or ("hybrid" in names and args.hybrid_mode == "endgame")):
+        parser.error("--endgame-solver requires a hybrid or search-enabled ONNX agent")
     if args.feature_samples < 0:
         parser.error("--feature-samples must be >= 0")
     if args.games < 2 or args.games % 2:
@@ -350,6 +383,11 @@ def main() -> None:
     except RuntimeError as error:
         parser.error(str(error))
     backend = None if native is None else NativeBackend(native, catalog, args.rust_threads)
+    if args.tree_reuse and backend is None:
+        parser.error("--tree-reuse requires the Rust backend")
+    if backend is not None and any((args.tree_reuse, args.progressive_widening, args.endgame_solver)):
+        if not hasattr(native.SearchBatch, "tuning"):
+            parser.error(_NATIVE_UPGRADE)
     if min(args.wave_samples, args.inference_batch) < 1:
         parser.error("wave samples and inference batch must be positive")
     if args.dominant_stop and args.gumbel_scale != 0:
@@ -370,7 +408,6 @@ def main() -> None:
             parser.error(_NATIVE_UPGRADE)
         if args.profile:
             backend.profile = Counter()
-    names = (args.agent_a, args.agent_b)
     if names[0] == names[1]:
         names = (f"{names[0]}_a", f"{names[1]}_b")
     evaluator_cache = {}
@@ -392,9 +429,9 @@ def main() -> None:
     report["backend"] = "rust" if backend is not None else "python"
     report["parallel_games"] = args.parallel_games
     report["plan_prior_weights"] = [args.plan_prior_weight_a, args.plan_prior_weight_b]
-    if "hybrid" in (args.agent_a, args.agent_b):
-        report["search_tuning"] = {key: getattr(args, key) for key in
-                                   ("candidates", "auto_candidates", "c_scale", "determinization_pool", "wave_samples", "dominant_stop")}
+    if {"hybrid", "onnx"} & {args.agent_a, args.agent_b}:
+        report["search_tuning"] = dict(search_tuning(args), wave_samples=args.wave_samples,
+                                       dominant_stop=args.dominant_stop)
     if backend is not None and backend.profile is not None:
         stages = ("determination_cpu", "step_cpu", "infoset_cpu", "unpack_wall")
         report["native_stage_ms"] = {stage: backend.profile[stage] / 1e6 for stage in stages}

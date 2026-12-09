@@ -14,7 +14,7 @@ from engine.native import NativeBackend, load_native
 from nn.checkpoints import load_checkpoint
 from nn.compact import COMPACT_BYTES, CompactExpansion
 from nn.native_inference import LeafEvaluator, NativeEvaluator, PipelineEvaluator
-from search.cli import add_search_tuning_args
+from search.cli import add_search_tuning_args, search_tuning
 from search.gumbel import SearchConfig
 
 from .common import add_runtime_args, argument_metadata, configure_runtime, write_json
@@ -75,9 +75,7 @@ def main(argv=None):
         parser.error("rebuild the Rust extension for the compact observation ABI")
     backend = NativeBackend(native, catalog, args.rust_threads)
     agent = NeuralAgent(model, amp=args.amp)
-    search = SearchConfig(args.deep_simulations, gumbel_scale=1.0, candidates=args.candidates,
-                          c_scale=args.c_scale, auto_candidates=args.auto_candidates,
-                          determinization_pool=args.determinization_pool)
+    search = SearchConfig(args.deep_simulations, gumbel_scale=1.0, **search_tuning(args))
     try:
         import psutil
     except ImportError:

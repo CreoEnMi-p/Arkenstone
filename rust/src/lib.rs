@@ -17,7 +17,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use random::{Random, Xoshiro};
 use rayon::prelude::*;
-use search::{Config, ConfigWire, Leaf, Root, SearchResult, SearchRng};
+use search::{Config, ConfigWire, Leaf, ReuseTree, Root, SearchResult, SearchRng};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -288,6 +288,10 @@ impl NativeObservation {
 
     fn greedy_action(&self, mask: Mask) -> PyResult<usize> {
         Ok(gate::greedy(self.policy_mask(mask)?, mask))
+    }
+
+    fn root_solver_candidate(&self) -> PyResult<bool> {
+        Ok(endgame::candidate(self.policy_observation()?))
     }
 
     fn endgame_candidate(
@@ -580,6 +584,11 @@ enum SearchRandom {
     Xoshiro(u64),
 }
 
+#[pyclass(module = "_arkenstone_native", frozen)]
+struct TreeReuse(ReuseTree);
+
+type ReuseWire = Option<(Option<Py<TreeReuse>>, Vec<usize>)>;
+
 type SearchWire = (
     Py<NativeObservation>,
     Mask,
@@ -650,7 +659,7 @@ impl SearchBatch {
 #[pymethods]
 impl SearchBatch {
     #[new]
-    #[pyo3(signature = (requests, physics, profiling=false, color_entities=false, wave_samples=1, dominant_stop=false))]
+    #[pyo3(signature = (requests, physics, profiling=false, color_entities=false, wave_samples=1, dominant_stop=false, *, reuse=None))]
     fn new(
         requests: Vec<SearchWire>,
         physics: bool,
@@ -658,9 +667,16 @@ impl SearchBatch {
         color_entities: bool,
         wave_samples: usize,
         dominant_stop: bool,
+        reuse: Option<Vec<ReuseWire>>,
     ) -> PyResult<Self> {
+        let reuse = reuse.unwrap_or_else(|| (0..requests.len()).map(|_| None).collect());
+        if reuse.len() != requests.len() {
+            return Err(invalid("tree reuse entries must match the search batch"));
+        }
         let mut roots = Vec::with_capacity(requests.len());
-        for (obs, mask, policy, value, random_state, config) in requests {
+        for ((obs, mask, policy, value, random_state, config), reuse) in
+            requests.into_iter().zip(reuse)
+        {
             let obs = obs.get().0.clone();
             let random = match random_state {
                 SearchRandom::Mt19937(state) => {
@@ -672,6 +688,9 @@ impl SearchBatch {
             let mut root = Root::new(obs, mask, &policy, value, random, config).map_err(invalid)?;
             root.set_schedule(wave_samples, dominant_stop)
                 .map_err(invalid)?;
+            if let Some((prior, played)) = reuse {
+                root.enable_reuse(prior.as_ref().map(|tree| &tree.get().0), &played);
+            }
             if profiling {
                 root.enable_profiling();
             }
@@ -763,6 +782,21 @@ impl SearchBatch {
             .collect()
     }
 
+    fn tuning(&self) -> Vec<(bool, Option<&'static str>, bool)> {
+        self.roots.iter().map(Root::tuning).collect()
+    }
+
+    fn take_reuse(&mut self) -> PyResult<Vec<Option<TreeReuse>>> {
+        if self.roots.iter().any(|root| !root.done()) {
+            return Err(PyRuntimeError::new_err("search is still running"));
+        }
+        Ok(self
+            .roots
+            .iter_mut()
+            .map(|root| root.take_reuse().map(TreeReuse))
+            .collect())
+    }
+
     fn timings_ns(&self) -> (u64, u64, u64, u64) {
         let mut summed = [0; 3];
         for root in &self.roots {
@@ -841,6 +875,7 @@ fn _arkenstone_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeObservation>()?;
     module.add_class::<NativeWorld>()?;
     module.add_class::<SearchBatch>()?;
+    module.add_class::<TreeReuse>()?;
     module.add_class::<self_play::SelfPlayPool>()?;
     module.add_function(wrap_pyfunction!(self_play::self_play_root_priors, module)?)?;
     module.add_function(wrap_pyfunction!(encode_batch, module)?)?;

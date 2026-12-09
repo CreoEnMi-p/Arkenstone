@@ -126,7 +126,7 @@ fn finish(
     mut world: World,
     turn: usize,
     discard_first: usize,
-    check: &impl Fn(&World) -> bool,
+    check: &mut impl FnMut(&World) -> bool,
 ) -> bool {
     let pos = &world.position;
     if pos.winners.is_some() || pos.turn != turn {
@@ -145,10 +145,10 @@ fn finish(
         })
 }
 
-fn project(world: &World, action: usize, check: impl Fn(&World) -> bool) -> bool {
+fn project(world: &World, action: usize, mut check: impl FnMut(&World) -> bool) -> bool {
     let mut child = world.clone();
     child.step_legal(action);
-    finish(child, world.position.turn, DISCARD, &check)
+    finish(child, world.position.turn, DISCARD, &mut check)
 }
 
 fn private_finish_cards(obs: &Observation) -> impl Iterator<Item = &Card> {
@@ -165,10 +165,30 @@ pub fn has_private_finish(obs: &Observation) -> bool {
     private_finish_cards(obs).next().is_some()
 }
 
+pub fn candidate(obs: &Observation) -> bool {
+    obs.position
+        .players
+        .iter()
+        .any(|player| player.score >= obs.position.target - 3)
+}
+
 pub fn solve(
     obs: &Observation,
     mask: Mask,
     proven_only: bool,
+) -> Result<Option<Tactic>, &'static str> {
+    solve_with_mode(obs, mask, proven_only, false)
+}
+
+pub fn solve_root(obs: &Observation, mask: Mask) -> Result<Option<Tactic>, &'static str> {
+    solve_with_mode(obs, mask, false, true)
+}
+
+fn solve_with_mode(
+    obs: &Observation,
+    mask: Mask,
+    proven_only: bool,
+    root_solver: bool,
 ) -> Result<Option<Tactic>, &'static str> {
     let actor = obs.viewer;
     let pos = &obs.position;
@@ -183,6 +203,7 @@ pub fn solve(
         return Err("endgame mask contains an illegal action");
     }
     let can_score_noble = player.score + noble_gain(catalog, pos, player, None) >= pos.target;
+    let mut best_win = None;
     for action in actions(mask) {
         if pos.phase == Phase::Main
             && !can_score_noble
@@ -190,25 +211,39 @@ pub fn solve(
         {
             continue;
         }
-        if project(&world, action, |after| {
+        let mut action_win = None;
+        project(&world, action, |after| {
             let pos_after = &after.position;
-            if let Some(winners) = &pos_after.winners {
-                return winners.as_slice() == [actor];
-            }
             let me = standing(&pos_after.players[actor]);
-            me.0 >= pos.target
-                && actor == pos.first
-                && me
-                    > race.ceiling(
-                        pos_after,
-                        after.deck_sizes(),
-                        refill_slot(pos, action),
-                        true,
-                        1,
-                    )
-        }) {
-            return Ok(Some((action, "forced_win")));
+            let win = if let Some(winners) = &pos_after.winners {
+                winners.as_slice() == [actor] && (me.0 >= pos.target || !root_solver)
+            } else {
+                me.0 >= pos.target
+                    && actor == pos.first
+                    && me
+                        > race.ceiling(
+                            pos_after,
+                            after.deck_sizes(),
+                            refill_slot(pos, action),
+                            true,
+                            1,
+                        )
+            };
+            if win {
+                let candidate = (me, std::cmp::Reverse(action));
+                action_win = Some(action_win.map_or(candidate, |current| candidate.max(current)));
+            }
+            win && !root_solver
+        });
+        if let Some(win) = action_win {
+            if !root_solver {
+                return Ok(Some((action, "forced_win")));
+            }
+            best_win = Some(best_win.map_or(win, |current| win.max(current)));
         }
+    }
+    if let Some((_, std::cmp::Reverse(action))) = best_win {
+        return Ok(Some((action, "forced_win")));
     }
 
     let private: SmallVec<[_; RESERVE_LIMIT]> = private_finish_cards(obs).collect();
@@ -261,7 +296,8 @@ pub fn solve(
     }
     let turns = if race.imminent(pos, race.ceiling(pos, obs.deck_sizes, None, false, 1)) {
         1
-    } else if race.imminent(pos, race.ceiling(pos, obs.deck_sizes, None, false, 2)) {
+    } else if !root_solver && race.imminent(pos, race.ceiling(pos, obs.deck_sizes, None, false, 2))
+    {
         2
     } else {
         return Ok(None);
@@ -269,17 +305,18 @@ pub fn solve(
     let public_cards = bit(RESERVE_DECK) - bit(BUY_MARKET);
     for action in actions(mask & public_cards).chain(actions(mask & !public_cards)) {
         if project(&world, action, |after| {
-            after.position.winners.is_none()
-                && !race.imminent(
-                    &after.position,
-                    race.ceiling(
+            (root_solver && after.position.winners.as_deref() == Some(&[]))
+                || (after.position.winners.is_none()
+                    && !race.imminent(
                         &after.position,
-                        after.deck_sizes(),
-                        refill_slot(pos, action),
-                        false,
-                        turns,
-                    ),
-                )
+                        race.ceiling(
+                            &after.position,
+                            after.deck_sizes(),
+                            refill_slot(pos, action),
+                            root_solver,
+                            turns,
+                        ),
+                    ))
         }) {
             return Ok(Some((
                 action,

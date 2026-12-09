@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from random import Random
 
 from engine import ACTION_COUNT, ActorObservation, LegalMask
-from search.endgame import Tactic, private_finish_cards, solve_endgame
+from search.endgame import Tactic, endgame_candidate, private_finish_cards, solve_endgame
 from search.gate import GateConfig, near_endgame, trigger_reasons
 from search.gumbel import SearchConfig, SearchResult, gumbel_search
 
@@ -39,6 +39,11 @@ class HybridAgent:
         self.gate = gate
         self.rng = Random(seed)
         self.telemetry: Counter[str] = Counter()
+        self.reuse = None
+        if search.tree_reuse:
+            from search.gumbel_native import ReuseSession
+
+            self.reuse = ReuseSession()
 
     def select_action(self, obs: ActorObservation, legal_mask: LegalMask) -> int:
         if legal_mask.bits.bit_count() == 1:
@@ -66,7 +71,7 @@ class HybridAgent:
         # or an opponent turn even if the learned horizon probability drops.
         attempted = False
         horizon = tuple(head[1] for head in policy.horizon_probabilities)
-        if self.endgame_enabled:
+        if self.endgame_enabled and not self.search.endgame_solver:
             attempted = (near_endgame(obs, policy, self.gate) or bool(private_finish_cards(obs))
                          if native_position is None else
                          native_position.endgame_candidate(horizon, self.gate.threat_score, self.gate.threat_probability))
@@ -95,6 +100,10 @@ class HybridAgent:
                     (config.entropy_threshold, config.confidence_threshold, config.threat_score,
                      config.threat_probability, config.disagreement_gap),
                 ))
+        if self.search.endgame_solver and not reasons:
+            candidate = endgame_candidate(obs) if native_position is None else native_position.root_solver_candidate()
+            if candidate:
+                reasons = ("endgame_solver",)
         if attempted or reasons:
             self.telemetry["system2"] += 1
         if reasons:
@@ -103,6 +112,14 @@ class HybridAgent:
         return HybridDecision(policy.action, policy.probabilities, policy.value)
 
     def finish_search(self, result: SearchResult, reasons: tuple[str, ...]) -> HybridDecision:
+        if result.solver_attempted:
+            self.telemetry["endgame"] += 1
+        if result.tactic is not None:
+            self.telemetry.update(("endgame_override", f"tactic:{result.tactic}"))
+            self.telemetry["gumbel"] -= 1
+            return HybridDecision(result.action, result.probabilities, result.value, endgame=result.tactic)
+        if self.reuse is not None:
+            self.telemetry.update(tree_reuse_searches=1, tree_reuse_hits=result.tree_reuse_hit)
         simulations = sum(result.visits)
         self.telemetry["search_depth_sum"] += result.mean_depth * simulations
         self.telemetry["search_simulations"] += simulations

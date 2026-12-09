@@ -3,12 +3,13 @@
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field, replace
-from math import exp, isfinite, log
+from math import exp, isfinite, isqrt, log
 from random import Random
 
 from agents.neural import NeuralAgent, NeuralDecision
 from engine import ACTION_COUNT, ActorObservation, LegalMask, WorldState
 from features.plans import plan_position
+from .endgame import root_tactic
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,9 @@ class SearchConfig:
     plan_prior_weight: float = 0.0  # Deprecated static search-prior experiment.
     auto_candidates: bool = False
     determinization_pool: int = 0
+    progressive_widening: bool = False
+    tree_reuse: bool = False
+    endgame_solver: bool = False
 
     def __post_init__(self) -> None:
         if not isfinite(self.plan_prior_weight) or self.plan_prior_weight < 0:
@@ -39,6 +43,8 @@ class SearchConfig:
             raise ValueError("value_weight must be positive")
         if self.determinization_pool < 0:
             raise ValueError("determinization_pool must be nonnegative")
+        if self.progressive_widening and not self.determinization_pool:
+            raise ValueError("progressive widening requires a positive determinization pool")
         if self.q_norm not in ("none", "minmax"):
             raise ValueError("Q normalization must be none or minmax")
 
@@ -66,6 +72,15 @@ class SearchResult:
     visits: tuple[int, ...]
     max_depth: int
     mean_depth: float
+    tactic: str | None = None
+    solver_attempted: bool = False
+    tree_reuse_hit: bool = False
+
+
+def tactic_result(action: int, reason: str, value: float) -> SearchResult:
+    return SearchResult(action, tuple(float(i == action) for i in range(ACTION_COUNT)),
+                        1.0 if reason.startswith("forced") else _value(value),
+                        (0,) * ACTION_COUNT, 0, 0.0, reason, True)
 
 
 def _minimum_budget(width: int) -> int:
@@ -106,6 +121,7 @@ class _Edge:
     visits: int = 0
     total: float = 0.0
     pending: int = 0
+    refills: set[int] | None = None
 
     def q(self, fallback: float) -> float:
         return self.total / self.visits if self.visits else fallback
@@ -254,6 +270,7 @@ class _Root:
         while True:
             edges.append((world.active_player, edge))
             edge.pending += 1
+            market = world.market.copy() if config.progressive_widening else None
             world.step(action)
             depth = len(edges)
             if world.winners is not None:
@@ -262,7 +279,19 @@ class _Root:
                 break
             actor = world.active_player
             observation = world.get_observation(actor)
-            history = history.advance(action, observation)
+            refill = next((card.id for before, card in zip(market, world.market, strict=True)
+                           if card is not None and card != before), None) if market is not None else None
+            expand = True
+            if refill is not None:
+                if edge.refills is None:
+                    edge.refills = set()
+                if refill not in edge.refills:
+                    expand = len(edge.refills) < isqrt(edge.visits + edge.pending)
+                    if expand:
+                        edge.refills.add(refill)
+            # Evaluate every sampled outcome. Novel outcomes beyond the cap
+            # contribute a leaf value without growing a persistent branch.
+            history = history.advance(action, observation) if expand else _PublicHistory()
             # At this public history, share stats exactly when the actor's
             # own observations agree, regardless of the preceding actor's hand.
             child = history.nodes.get(observation)
@@ -294,15 +323,26 @@ def gumbel_search_batch(
     requests: Sequence[SearchRequest], agent: NeuralAgent, telemetry: Counter | None = None,
 ) -> list[SearchResult]:
     roots = []
-    for request in requests:
+    results = {}
+    attempted = set()
+    for index, request in enumerate(requests):
+        if request.config.tree_reuse:
+            raise ValueError("tree reuse requires an ongoing Rust Arena game")
+        if request.config.endgame_solver:
+            eligible, tactic = root_tactic(request.observation, request.mask)
+            if eligible:
+                attempted.add(index)
+            if tactic is not None:
+                results[index] = tactic_result(tactic.action, tactic.reason, request.policy.value)
+                continue
         weight = request.config.plan_prior_weight
         if weight:
             logits = {a: log(max(request.policy.probabilities[a], 1e-30)) for a in request.mask.actions()}
             prior = _guided_priors(logits, request.observation, request.mask, weight, agent.model.config.plan_config)
             policy = replace(request.policy, probabilities=tuple(prior.get(a, 0.0) for a in range(ACTION_COUNT)))
             request = replace(request, policy=policy)
-        roots.append(_Root(request))
-    running = [(root, root.waves()) for root in roots]
+        roots.append((index, _Root(request)))
+    running = [(root, root.waves()) for _, root in roots]
     while running:
         frontier = {}
         paths = []
@@ -332,7 +372,9 @@ def gumbel_search_batch(
         for path in paths:
             path.backup()
         running = following
-    return [root.result() for root in roots]
+    for index, root in roots:
+        results[index] = replace(root.result(), solver_attempted=index in attempted)
+    return [results[index] for index in range(len(requests))]
 
 
 def gumbel_search(
