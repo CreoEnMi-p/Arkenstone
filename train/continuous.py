@@ -21,12 +21,12 @@ _OWNERSHIP_FIELD = 1
 _SEARCH_VALUE_FIELD = 2
 
 
-def replay_columns(blob, entity_rows, target=15, *, opp_actions=False):
+def replay_columns(blob, entity_rows, target=15, *, signals=Signals()):
     magic, turns0, turns1, hit0, hit1, score, winners = _HEADER.unpack_from(blob)
     offset = _HEADER.size
     extras = []
     if magic == b"ASP2":
-        if len(blob) == offset or blob[offset] not in (1, 2, 3):
+        if len(blob) == offset or blob[offset] & ~(_OWNERSHIP_FIELD | _SEARCH_VALUE_FIELD):
             raise ValueError("unsupported self-play replay fields")
         fields = blob[offset]
         offset += 1
@@ -57,14 +57,18 @@ def replay_columns(blob, entity_rows, target=15, *, opp_actions=False):
     outcomes = (((winners >> actor) & 1).astype(np.float32) * 2 - 1) if winners else np.zeros(len(rows), np.float32)
     columns = {
         "tokens": rows["tokens"], "masks": rows["masks"], "actions": rows["actions"].astype(np.int64),
-        "outcomes": outcomes, "horizons": targets.astype(np.float32), "horizon_valid": valid.astype(np.float32),
+        "outcomes": outcomes, "horizons": targets.astype(np.float32), "horizon_valid": valid,
         "score_diffs": (score * sign / target).astype(np.float32),
     }
-    if "ownership" in rows.dtype.names:
+    if signals.ownership_weight:
+        if "ownership" not in rows.dtype.names:
+            raise ValueError("self-play replay is missing ownership targets; rebuild the Rust extension")
         columns["ownership"] = rows["ownership"]
-    if opp_actions:
+    if signals.opp_policy_weight:
         columns["opp_actions"] = opponent_action_targets(actor, rows["actions"])
-    if "search_values" in rows.dtype.names:
+    if signals.search_value_weight:
+        if "search_values" not in rows.dtype.names:
+            raise ValueError("self-play replay is missing search values; rebuild the Rust extension")
         columns["search_values"] = rows["search_values"]
     columns.update(policy=rows["policy"], policy_mask=rows["deep"])
     return columns
@@ -103,7 +107,7 @@ def self_play_pool(backend, evaluator, specs, args, search, replay=None, *, on_g
                 continue
             counters["games"] += 1
             if replay is not None:
-                columns = replay_columns(blob, model.config.entity_rows, opp_actions=bool(signals.opp_policy_weight))
+                columns = replay_columns(blob, model.config.entity_rows, signals=signals)
                 if len(columns["actions"]) != positions:
                     raise ValueError("completed native replay row count mismatch")
                 measured(profile, "replay_append_wall", replay.append_columns, columns)

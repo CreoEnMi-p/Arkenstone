@@ -1,7 +1,9 @@
 """Audit the continuous native pool, replay ABI, and new inference modes."""
 
+from dataclasses import replace
 from pathlib import Path
 from random import Random
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -10,15 +12,19 @@ torch = pytest.importorskip("torch")
 
 from agents import GreedyAgent
 from agents.neural import NeuralAgent
-from engine import ACTION_COUNT, Catalog, WorldState
+from engine import ACTION_COUNT, Action, Catalog, WorldState
 from engine.native import NativeBackend, load_native
-from nn.models import ModelConfig, build_model
+from nn.encoding import OPP_RESERVE_START
+from nn.models import HORIZONS, ModelConfig, Prediction, build_model
 from nn.native_inference import LeafEvaluator
 from search.gumbel import SearchConfig
 from search.gumbel_native import native_config
-from train.continuous import replay_columns
-from train.data import Batch, EpisodeTrace, Frame, entity_ids, next_opponent_actions
+from train.continuous import replay_columns, self_play_pool
+from train.data import IGNORE_TARGET, Batch, EpisodeTrace, Frame, entity_ids, next_opponent_actions
+from train.gumbel_az import _collect, _game_specs
+from train.parallel import NativeGames
 from train.replay import ReplayRing
+from train.signals import EXPERIMENT, RolloutHeads, Signals
 
 
 @pytest.fixture(autouse=True)
@@ -61,6 +67,7 @@ def _play(backend, seeds, slots, capacity, limit, **replay_fields):
 def test_pool_seeds_and_replay_are_independent_of_slot_and_transfer_counts(backend, record_targets):
     seeds = [(i, 2**45 + i, 2**63 + i) for i in range(5)]
     fields = dict(record_ownership=True, record_search_values=True, record_fast_policy=True) if record_targets else {}
+    signals = Signals(ownership_weight=1, opp_policy_weight=1, search_value_weight=1) if record_targets else Signals()
     expected = _play(backend, seeds, slots=1, capacity=6, limit=1024, **fields)
     actual = _play(backend, seeds, slots=3, capacity=2, limit=1024, **fields)
     assert actual == expected
@@ -68,8 +75,8 @@ def test_pool_seeds_and_replay_are_independent_of_slot_and_transfer_counts(backe
 
     for index, row in actual.items():
         blob = row[-1]
-        assert blob[:4] == (b"ASP2" if record_targets else b"ASP1")
-        replay = replay_columns(blob, 31, opp_actions=record_targets)
+        assert blob[:4] == b"ASP2"
+        replay = replay_columns(blob, 31, signals=signals)
         trace = EpisodeTrace(WorldState.new(backend.catalog, seed=seeds[index][0]))
         frames = []
         for tokens, mask, action in zip(replay["tokens"], replay["masks"], replay["actions"], strict=True):
@@ -88,12 +95,15 @@ def test_pool_seeds_and_replay_are_independent_of_slot_and_transfer_counts(backe
         for name, target in batch.columns():
             np.testing.assert_array_equal(replay[name], target.numpy())
         if record_targets:
+            assert replay_columns(blob, 31).keys() == replay.keys() - {"ownership", "opp_actions", "search_values"}
             np.testing.assert_array_equal(replay["opp_actions"], next_opponent_actions(tuple(frames)).numpy())
             np.testing.assert_array_equal(np.isnan(replay["search_values"]), replay["masks"].sum(axis=1) == 1)
             assert (~replay["policy_mask"]).any()
             np.testing.assert_allclose(replay["policy"].sum(axis=1), 1, atol=1e-6)
         else:
             assert not {"ownership", "opp_actions", "search_values"} & replay.keys()
+            with pytest.raises(ValueError, match="missing ownership targets"):
+                replay_columns(blob, 31, signals=EXPERIMENT)
         with ReplayRing(7) as ring:
             ring.append_columns(replay)
             assert ring.size == min(7, row[0])
@@ -118,6 +128,151 @@ def test_continuous_training_applies_auxiliary_targets(backend, tmp_path):
     assert wave["games"] == 2 and wave["optimizer_steps"] > 0
     assert wave["ownership_loss"] > 0 and wave["opp_policy_loss"] > 0
     assert state["replay_seen"] == wave["positions"] and state["ema_weights"]
+
+
+def test_pool_replay_matches_synchronous_collector_with_all_signals(backend):
+    class DeterministicNetwork(torch.nn.Module):
+        config = ModelConfig("color_attention")
+
+        def __init__(self):
+            super().__init__()
+            logits = torch.arange(ACTION_COUNT, dtype=torch.float32) * -0.04
+            logits[Action.BUY_MARKET:Action.RESERVE_MARKET] += 8
+            logits[Action.RESERVE_DECK:Action.PASS] += 5
+            logits[Action.PASS] = -10
+            self.logits = torch.nn.Parameter(logits, requires_grad=False)
+
+        def forward(self, tokens, masks):
+            count = len(tokens)
+            logits = self.logits.expand(count, -1).masked_fill(~masks, -torch.inf)
+            values = tokens.new_full((count,), 0.125)
+            return Prediction(logits, values, tokens.new_zeros((count, 2, len(HORIZONS))), tokens.new_zeros(count))
+
+    args = SimpleNamespace(games_per_wave=5, pool_slots=3, fast_simulations=4, deep_fraction=0.25,
+                           wave_samples=1, endgame=True, profile=False, amp=False, double_buffer=False)
+    signals = replace(EXPERIMENT, opp_policy_weight=0.1, search_value_weight=0.1, fast_policy_weight=0.1)
+    search = SearchConfig(8, depth=3, c_scale=0.2, determinization_pool=8)
+    model = DeterministicNetwork()
+    sync_pool = NativeGames(backend, 2, physics=True, color_entities=True, record_owners=True)
+    sync, _ = _collect(sync_pool, model, args, search, Random(582), signals=signals)
+    runtime = LeafEvaluator(NeuralAgent(model), 8)
+    blobs = {}
+    specs = _game_specs(args, Random(582))
+    hidden = searched = forced_win = 0
+    with ReplayRing(97, window_scale=signals.replay_window_scale, seen=100) as ring:
+        report = self_play_pool(backend, runtime, specs, args, search, ring, signals=signals,
+                                on_game=lambda index, _positions, blob: blobs.update({index: blob}))
+        assert report["games"] == len(specs) and report["truncated_games"] == 0
+        assert ring.seen == 100 + report["positions"]
+        assert ring.window == min(ring.size, int(signals.replay_window_scale * ring.seen ** 0.75))
+    for spec, (batch, policy, policy_mask) in zip(specs, sync, strict=True):
+        actual = replay_columns(blobs[spec.index], model.config.entity_rows, signals=signals)
+        expected = dict(batch.columns(), policy=policy, policy_mask=policy_mask)
+        assert actual.keys() == expected.keys()
+        for name, column in expected.items():
+            expected_array = column.numpy()
+            np.testing.assert_array_equal(actual[name], expected_array, err_msg=name)
+            assert actual[name].dtype == expected_array.dtype, name
+            assert actual[name].tobytes() == expected_array.tobytes(), name
+        world = WorldState.new(backend.catalog, seed=spec.seed)
+        for row, action in enumerate(actual["actions"]):
+            obs = world.get_observation(world.active_player)
+            for index, reserve in enumerate(obs.players[1 - obs.viewer].reserves, OPP_RESERVE_START):
+                if reserve.card is None:
+                    assert actual["ownership"][row, index] == IGNORE_TARGET
+                    hidden += 1
+            if np.isfinite(actual["search_values"][row]):
+                searched += 1
+            elif actual["masks"][row].sum() > 1:
+                forced_win += 1
+            world.step(int(action))
+    assert hidden and searched and forced_win
+
+
+@pytest.fixture
+def cuda_compile():
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        pytest.skip("CUDA BF16 unavailable")
+    pytest.importorskip("triton")
+
+
+def test_compiled_leaf_inference_uses_current_wdl_expectation(backend, cuda_compile, monkeypatch):
+    def training_only(*_args, **_kwargs):
+        pytest.fail("compiled leaf inference called a training-only head")
+
+    monkeypatch.setattr(RolloutHeads, "forward", training_only)
+    torch.manual_seed(34)
+    model = build_model(ModelConfig("color_attention", d_model=32, n_layers=1, wdl=True, hl_gauss=True)).cuda().eval()
+    agent = NeuralAgent(model, amp=True)
+    runtime = LeafEvaluator(agent, 8, compile_model=True)
+    for index, (obs, mask) in enumerate(_boards(backend.catalog, 5)):
+        tokens, masks = agent.encode(obs, mask)
+        runtime.tokens[index].copy_(tokens)
+        runtime.masks[index].copy_(masks)
+
+    @torch.inference_mode()
+    def predict():
+        logits, values = runtime.evaluate(5)
+        assert logits.shape == (5, ACTION_COUNT) and values.shape == (5,)
+        tokens, masks = runtime.tokens[:5].cuda(), runtime.masks[:5].cuda()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            eager = model(tokens, masks)
+            raw, *_ = model.training_outputs(tokens, masks)
+        probabilities = raw.value.softmax(dim=-1)
+        torch.testing.assert_close(eager.value, probabilities[:, 2] - probabilities[:, 0])
+        torch.testing.assert_close(torch.from_numpy(values), eager.value.cpu(), atol=0.02, rtol=0.02)
+        legal = runtime.mask_view[:5]
+        np.testing.assert_array_equal(np.isneginf(logits), ~legal)
+        np.testing.assert_allclose(logits[legal], eager.logits.cpu().numpy()[legal], atol=0.06, rtol=0.02)
+        return values.copy()
+
+    before = predict()
+    with torch.no_grad():
+        model.outcomes.value_head.bias[2].add_(2)
+    assert np.all(predict() > before + 0.1)
+    assert runtime.inference_rows == 16 and runtime.valid_rows == 10
+
+
+def test_compiled_pool_trains_resumes_and_exports_ema(backend, cuda_compile, tmp_path):
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    from nn.checkpoints import load_checkpoint
+    from nn.export_onnx import main as export
+    from train.gumbel_az import main
+
+    last, best, onnx_path = (tmp_path / name for name in ("last.pt", "best.pt", "best.onnx"))
+    common = [
+        "--smoke", "--backend", "rust", "--device", "cuda", "--amp", "--compile", "--pool-slots", "3",
+        "--inference-batch", "8", "--c-scale", "0.2", "--determinization-pool", "8", "--games-per-wave", "3",
+        "--warmup-games", "1", "--batch-size", "32", "--fast-simulations", "2", "--deep-simulations", "4",
+        "--eval-every", "2", "--eval-simulations", "16", "--no-final-eval", "--output-dir", str(tmp_path),
+        "--replay-mmap", str(tmp_path / "replay"), "--rust-threads", str(backend.module.rust_threads()),
+    ]
+    main([*common, "--preset", "compact", "--training-signals", "--opp-policy-weight", "0.1",
+          "--search-value-weight", "0.1", "--fast-policy-weight", "0.1", "--waves", "2"])
+    model, metadata = load_checkpoint(last, load_training_state=True)
+    first = metadata["training_state"]
+    assert first["wave"] == 2 and first["games"] == 6
+    assert model.config.wdl and model.config.hl_gauss
+    assert all(row["optimizer_steps"] and np.isfinite(row["loss"]) for row in first["progress"])
+    selected, metadata = load_checkpoint(best)
+    assert metadata["training"]["wave"] == 2
+    for name, weights in selected.state_dict().items():
+        torch.testing.assert_close(weights, first["ema_weights"][name], rtol=0, atol=0)
+
+    main([*common, "--resume", str(last), "--waves", "3"])
+    _, metadata = load_checkpoint(last, load_training_state=True)
+    resumed = metadata["training_state"]
+    assert resumed["wave"] == 3 and resumed["games"] == 9
+    assert resumed["contract"] == first["contract"]
+    assert resumed["progress"][:2] == first["progress"]
+    wave = resumed["progress"][-1]
+    assert resumed["replay_seen"] == first["replay_seen"] + wave["positions"]
+    assert wave["optimizer_steps"] and np.isfinite(wave["loss"])
+    assert wave["ownership_loss"] > 0 and wave["opp_policy_loss"] > 0
+    assert resumed["scheduler"]["last_epoch"] == first["scheduler"]["last_epoch"] + wave["optimizer_steps"]
+    export([str(best), str(onnx_path), "--verify"])
+    assert onnx_path.is_file()
 
 
 def test_continuous_truncation_refills_and_discards_unfinished_replay(backend):
