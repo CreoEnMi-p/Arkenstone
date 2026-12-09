@@ -365,16 +365,12 @@ def _check_compact_positions(backend, agent, boards):
         max_diff = max(max_diff, np.max(np.abs(x - actual)), np.max(np.abs(torch.stack(py_x).numpy() - actual)))
         assert np.array_equal(m, lane.mask_view[:count])
         assert np.array_equal(torch.stack(py_m).numpy(), m)
-        # Run both inputs through the same model/batch precision. This check
-        # isolates representation from differences between eager and compiled GEMMs.
         padded = np.concatenate((x, np.repeat(x[:1], 128 - count, axis=0)))
-        expanded_padded = np.concatenate((actual, np.repeat(actual[:1], 128 - count, axis=0)))
         lane.masks[count:].copy_(lane.masks[:1].expand(128 - count, -1))
         legacy = agent.predict_batch(torch.from_numpy(padded), lane.masks).logits[:count]
-        expanded = agent.predict_batch(torch.from_numpy(expanded_padded), lane.masks).logits[:count]
-        matches += (legacy.argmax(1) == expanded.argmax(1)).sum().item()
         evaluator.launch(lane, count)
         logits, values = evaluator.result(lane, None)
+        matches += np.count_nonzero(legacy.argmax(1).cpu().numpy() == logits.argmax(1))
         assert np.isneginf(logits[~m]).all() and np.isfinite(values).all()
     return max_diff, matches
 

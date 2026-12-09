@@ -12,7 +12,7 @@ Learner 使用独立线程和 CUDA stream，局结束后按原回放额度触发
 
 在 Windows 上使用仓库已有的 MSVC 和 Triton 设置。环境还有较高的 Inductor 编译并行度时，把 `TORCHINDUCTOR_COMPILE_THREADS` 设为 1。标准卡表和训练 checkpoint 由运行者提供。
 
-    python -m pip install --upgrade ./rust
+    python -m pip install --force-reinstall --no-deps ./rust
     $cards = @('--cards','local-data/cards.json','--nobles','local-data/nobles.json','--standard-counts')
     $run = @('--backend','rust','--device','cuda','--amp','--checkpoint','results/az-50k-v1/best.pt','--training-signals','--c-scale','0.2','--determinization-pool','8','--compile','--waves','2','--eval-every','2','--eval-games','2','--eval-simulations','4','--no-final-eval','--keep-last','0','--replay-capacity','16000')
     python -m train.benchmark_pipeline --output-dir results/issue36/baseline -- @cards @run --pool-slots 256 --inference-batch 256 --games-per-wave 256 --batch-size 128
@@ -20,3 +20,44 @@ Learner 使用独立线程和 CUDA stream，局结束后按原回放额度触发
     python -m train.benchmark_continuous @cards --checkpoint results/az-50k-v1/best.pt --pipeline --device cuda --amp --compile --seed 369905 --c-scale 0.2 --determinization-pool 8 --pool-slots 2048 --inference-batch 1024 --games 10000 --warmup-games 256 --report-every 1000 --output-dir results/issue36/stress
 
 基准脚本将每波的分段计时、预热后的吞吐统计及 `nvidia-smi dmon` 原始数据存到独立目录。加 `--trace` 可另跑一次短 torch.profiler CPU/CUDA 轨迹。CUDA Event 的流内时间与 CPU 段时间存在重叠，因此各段耗时不应相加作为端到端墙钟时间。训练吞吐包含采集、学习及波尾等待，评估与 checkpoint 写入单独执行。
+
+## 7940HX + RTX 4070 Laptop 实测
+
+使用同一份 50K best checkpoint、标准牌表、开局种子、BF16、混合 16/128 次搜索和原训练信号。取编译预热后的第二波。同步对照为 256 槽、256 推理 batch、128 学习 batch、8 Rayon 线程。流水线配置为 2048 槽、每池 1024 推理 batch、512 学习 batch、16 Rayon 线程。下表的训练吞吐包含波尾等待。两组的采集吞吐分别为 952 和 2430 positions/s。相对 Issue #23 历史采集基线 1181 positions/s，本次流水线采集吞吐为 2.06 倍。
+
+| 指标 | 256 槽同步 | 2048 槽流水线 |
+| --- | ---: | ---: |
+| 本波完赛局数 | 256 | 2048 |
+| positions/s | 493 | 2065 |
+| simulations/s | 20,612 | 86,666 |
+| games/min | 440 | 1831 |
+| pclk 中位数 / 峰值，MHz | 1125 / 2415 | 2580 / 2580 |
+| 功耗中位数 / 峰值，W | 15 / 32 | 83 / 104 |
+| SM 中位数 / 峰值，% | 36 / 52 | 76 / 98 |
+| 显存带宽占用中位数 / 峰值，% | 8 / 38 | 77 / 100 |
+| CUDA 预留峰值，MiB | 226 | 892 |
+
+时钟、功耗及利用率来自 dmon 秒级采样，按波次墙钟窗口对齐。流水线同机训练吞吐提高 **4.18 倍**，低于工单预期的 8–12 倍。当前批次中，GPU 推理和 CPU 搜索仍占主要时间。实测第二波采集 57.03 秒，Learner 剩余更新等待 10.07 秒。
+
+| 计时段 | 同步 ms/波 | 流水线 ms/波 | 同步 ms/千位置 | 流水线 ms/千位置 |
+| --- | ---: | ---: | ---: | ---: |
+| Rust MCTS + Encode | 6522.13 | 40548.21 | 378.27 | 292.58 |
+| H2D PCIe | 682.19 | 1348.89 | 39.57 | 9.73 |
+| GPU Forward | 8768.53 | 43406.47 | 508.56 | 313.21 |
+| D2H PCIe | 243.17 | 931.69 | 14.10 | 6.72 |
+| AdamW Backward | 9590.79 | 21065.83 | 556.25 | 152.00 |
+
+卡表、贵族和 50K checkpoint 的 SHA-256 分别为 `23cd7b9672cb63ab91b02e56076e1e0e01afe69880ecc1e47b09773cefb8e49c`、`1f45d60e0da8dbdb53e27151b2e7897e49d229eabc21fe5fa72f88827cf1f558` 和 `acdfc5b983349e3280c5f0e09b01073f72cd028a5020d6252ff02cf3f0c26207`。
+
+## 连续万局压测
+
+冻结 50K checkpoint，使用 2048 个总槽位、1024 推理 batch、16 个 Rayon 线程、混合 16/128 次搜索、8192 行回放和种子 369905。先预热 256 局，再连续完成 **10,000 局**。0 截断，全部通过 Rust 的逐步库存校验，进程正常退出。正式采集耗时 182.61 秒，产生 670,666 个位置和 28,047,568 次模拟，对应 3672.64 positions/s、153,591 simulations/s、3285.66 games/min。有效叶批平均 933 行。
+
+CUDA 预留峰值 194 MiB，进程工作集峰值 1.55 GiB，按千局采样的整机内存占用峰值为 14.24 GB。第 1000 局和第 8000 局的进程工作集分别是 1.55 GB 和 1.53 GB，期间 CUDA 预留量保持 194 MiB。
+
+## 回归验证
+
+- Rust 通过 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 和 8 项 `cargo test`。
+- 全部 163 项 pytest 用例通过。CUDA 环境使用 Python 3.11 执行了 161 项。外部 Splendor-Zero 原生扩展依赖 Python 3.12，两项真实 Arena 用例在该版本单独通过。
+- 1,000 个标准牌表的可达盘面上，GPU 展开与 Rust 和 Python FP32 编码的最大绝对差均为 0。经过 A/B CUDA Graph 的模型合法 argmax 与原编码模型一致 1,000/1,000。紧凑字节和回放标签测试覆盖对手暗保留牌隔离。
+- CUDA 回归覆盖原路径和流水线路径的两波训练、续训、EMA 选模和 ONNX 校验。`--pipeline --sync-train` 用 1024 学习 batch 运行 32 局并完成 4 次更新，CUDA 预留峰值约 1.17 GiB。导出的 torch.profiler 轨迹含 CPU 标注和 CUDA kernel、memcpy 事件。
