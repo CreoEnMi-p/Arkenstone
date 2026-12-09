@@ -12,6 +12,7 @@ from engine import ACTION_COUNT, Action, Card, Catalog, LegalMask, Noble, Phase,
 from engine.actions import TAKE_SETS
 from engine.native import NativeBackend, load_native
 from engine.state import ReservedCard
+from eval.batch import choose_batch
 from nn.models import ModelConfig, Prediction, build_model
 import search.gumbel as mcts
 from search.endgame import solve_endgame
@@ -165,6 +166,39 @@ def test_root_endgame_solver_respects_final_reply_and_legal_mask(v1, scenario):
     if scenario in ("draw", "tiebreak"):
         world.step(result.action)
         assert world.winners == (() if scenario == "draw" else (0,))
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize(("mode", "gate_fires"), [("endgame", False), ("gated", False), ("gated", True)])
+@pytest.mark.parametrize("winning", [False, True])
+def test_arena_endgame_solver_preserves_search_gates(native, mode, gate_fires, winning, monkeypatch):
+    world = _position([_card(1, 3 if winning else 1)], (12, 0), first=1)
+    obs, mask = world.get_observation(0), world.legal_mask()
+    policy_action = next(mask.actions())
+    assert policy_action != Action.BUY_MARKET
+    policy = NeuralDecision(policy_action, tuple(float(i == policy_action) for i in range(ACTION_COUNT)),
+                            0.0, 0.25, ((0.0, 0.0), (0.0, 0.0)), 0.0)
+    neural = _agent()
+    monkeypatch.setattr(neural, "describe", lambda *_: policy)
+    agent = HybridAgent(neural, mode=mode, endgame=False,
+                        search=SearchConfig(8, endgame_solver=True),
+                        gate=GateConfig(threat_score=0 if gate_fires else 20))
+    backend = NativeBackend(load_native("rust"), world.catalog) if native else None
+    row = (agent, None, mask, backend.pack(obs)) if native else (agent, obs, mask, None)
+    [action] = choose_batch([row], backend, None, {})
+    counts = agent.telemetry
+
+    assert mask[action] and counts["endgame"] == 1
+    assert counts["gate:endgame_solver"] == 0
+    if winning:
+        assert action == Action.BUY_MARKET and counts["tactic:forced_win"] == 1
+        assert counts["endgame_override"] == 1
+    elif not gate_fires:
+        assert action == policy_action and counts["endgame_override"] == 0
+    searched = gate_fires and not winning
+    assert counts["gumbel"] == int(searched)
+    assert counts["search_simulations"] == (8 if searched else 0)
+    assert counts["system2"] == 1
 
 
 def test_taking_last_needed_gem_blocks_a_two_turn_public_race():

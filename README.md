@@ -139,7 +139,7 @@ python -m train.plan_ablation --checkpoint results/az/best.pt --cards local-data
 
 `--tree-reuse` 用于 `eval.quick_eval --backend rust`。每局每方单独缓存从真实动作序列可达、且与当前行动者观测匹配的己方统计。翻开未知牌和揭示对手暗留牌会终止该分支的缓存。复用访问次数与当前模拟预算分开计数。
 
-`--endgame-solver` 在任一方距离目标三分以内时检查收官。它按分数与已购卡数判定胜负，为先手检查对手末回合，能证明胜利时直接走，在能阻止可见的下一回合得分威胁时优先防守。该开关启用时使用此根求解器。原有的 `--endgame` 仍控制默认的 Hybrid 战术路径。
+`--endgame-solver` 在任一方距离目标三分以内时检查收官。它按分数与已购卡数判定胜负，为先手检查对手末回合，能证明胜利时直接走，在能阻止可见的下一回合得分威胁时优先防守。该开关启用时使用此根求解器。原搜索门控未触发且求解器无战术时，直接沿用神经策略。原有的 `--endgame` 仍控制默认的 Hybrid 战术路径。
 
 以上开关默认关闭，`--c-scale` 默认是 1.0。Splendor-Zero 适配器使用 Python V1 搜索，支持世界池、Q 缩放、翻牌拓宽和残局解算。Rust 推理可用 `python -m pip install --upgrade ./rust` 更新。 终版权重测试见 [Issue #38 配对消融](docs/issue38-search-ablation.md)。
 

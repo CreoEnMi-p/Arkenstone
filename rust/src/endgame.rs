@@ -165,7 +165,7 @@ pub fn has_private_finish(obs: &Observation) -> bool {
     private_finish_cards(obs).next().is_some()
 }
 
-pub fn candidate(obs: &Observation) -> bool {
+fn candidate(obs: &Observation) -> bool {
     obs.position
         .players
         .iter()
@@ -180,8 +180,11 @@ pub fn solve(
     solve_with_mode(obs, mask, proven_only, false)
 }
 
-pub fn solve_root(obs: &Observation, mask: Mask) -> Result<Option<Tactic>, &'static str> {
-    solve_with_mode(obs, mask, false, true)
+pub fn root_tactic(obs: &Observation, mask: Mask) -> Result<(bool, Option<Tactic>), &'static str> {
+    if !candidate(obs) {
+        return Ok((false, None));
+    }
+    Ok((true, solve_with_mode(obs, mask, false, true)?))
 }
 
 fn solve_with_mode(

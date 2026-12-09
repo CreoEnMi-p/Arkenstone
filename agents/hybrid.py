@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from random import Random
 
 from engine import ACTION_COUNT, ActorObservation, LegalMask
-from search.endgame import Tactic, endgame_candidate, private_finish_cards, solve_endgame
+from search.endgame import Tactic, private_finish_cards, root_tactic, solve_endgame
 from search.gate import GateConfig, near_endgame, trigger_reasons
 from search.gumbel import SearchConfig, SearchResult, gumbel_search
 
@@ -83,10 +83,7 @@ class HybridAgent:
                 result = native_position.solve_endgame(mask.bits)
                 tactic = Tactic(*result) if result is not None else None
             if tactic is not None:
-                self.telemetry.update(("system2", "endgame_override", f"tactic:{tactic.reason}"))
-                probs = tuple(float(action == tactic.action) for action in range(ACTION_COUNT))
-                value = 1.0 if tactic.reason.startswith("forced") else policy.value
-                return HybridDecision(tactic.action, probs, value, endgame=tactic.reason)
+                return self._direct_tactic(tactic, policy.value)
         reasons = ()
         if self.mode == "always":
             reasons = ("always",)
@@ -101,15 +98,27 @@ class HybridAgent:
                      config.threat_probability, config.disagreement_gap),
                 ))
         if self.search.endgame_solver and not reasons:
-            candidate = endgame_candidate(obs) if native_position is None else native_position.root_solver_candidate()
-            if candidate:
-                reasons = ("endgame_solver",)
+            if native_position is None:
+                attempted, tactic = root_tactic(obs, mask)
+            else:
+                attempted, result = native_position.root_tactic(mask.bits)
+                tactic = Tactic(*result) if result is not None else None
+            if attempted:
+                self.telemetry["endgame"] += 1
+            if tactic is not None:
+                return self._direct_tactic(tactic, policy.value)
         if attempted or reasons:
             self.telemetry["system2"] += 1
         if reasons:
             self.telemetry.update(("gumbel", *(f"gate:{reason}" for reason in reasons)))
             return reasons
         return HybridDecision(policy.action, policy.probabilities, policy.value)
+
+    def _direct_tactic(self, tactic: Tactic, policy_value: float) -> HybridDecision:
+        self.telemetry.update(("system2", "endgame_override", f"tactic:{tactic.reason}"))
+        probs = tuple(float(action == tactic.action) for action in range(ACTION_COUNT))
+        value = 1.0 if tactic.reason.startswith("forced") else policy_value
+        return HybridDecision(tactic.action, probs, value, endgame=tactic.reason)
 
     def finish_search(self, result: SearchResult, reasons: tuple[str, ...]) -> HybridDecision:
         if result.solver_attempted:

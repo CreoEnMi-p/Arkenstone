@@ -386,7 +386,8 @@ def main() -> None:
     if args.tree_reuse and backend is None:
         parser.error("--tree-reuse requires the Rust backend")
     if backend is not None and any((args.tree_reuse, args.progressive_widening, args.endgame_solver)):
-        if not hasattr(native.SearchBatch, "tuning"):
+        if (not hasattr(native.SearchBatch, "tuning")
+                or (args.endgame_solver and not hasattr(native.NativeObservation, "root_tactic"))):
             parser.error(_NATIVE_UPGRADE)
     if min(args.wave_samples, args.inference_batch) < 1:
         parser.error("wave samples and inference batch must be positive")

@@ -541,11 +541,10 @@ impl Root {
         if mask & !legal != 0 {
             return Err("search mask contains an illegal action");
         }
-        let solver_attempted = config.endgame_solver && endgame::candidate(&observation);
-        let tactic = if solver_attempted {
-            endgame::solve_root(&observation, mask)?
+        let (solver_attempted, tactic) = if config.endgame_solver {
+            endgame::root_tactic(&observation, mask)?
         } else {
-            None
+            (false, None)
         };
         let mut rng = rng.into();
         let edges: Vec<_> = actions(mask)

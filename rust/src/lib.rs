@@ -290,8 +290,9 @@ impl NativeObservation {
         Ok(gate::greedy(self.policy_mask(mask)?, mask))
     }
 
-    fn root_solver_candidate(&self) -> PyResult<bool> {
-        Ok(endgame::candidate(self.policy_observation()?))
+    fn root_tactic(&self, mask: Mask) -> PyResult<(bool, Option<endgame::Tactic>)> {
+        let obs = self.policy_mask(mask)?;
+        endgame::root_tactic(obs, mask).map_err(invalid)
     }
 
     fn endgame_candidate(
