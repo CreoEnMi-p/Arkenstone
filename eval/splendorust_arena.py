@@ -326,7 +326,7 @@ def main(argv=None):
     parser.add_argument("--batch-pairs", type=int, default=8)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--simulations", type=int, default=64)
-    parser.add_argument("--opponent-simulations", type=int, default=6400)
+    parser.add_argument("--opponent-simulations", type=int)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--audit", action="store_true")
@@ -334,6 +334,8 @@ def main(argv=None):
     parser.add_argument("--cuda-service", type=Path, help="Pinned SplendoRust checkout for its local inference service")
     parser.add_argument("--torch-weights", type=Path, help="Decompressed official runtime checkpoint for the service")
     args = parser.parse_args(argv)
+    if args.opponent_simulations is None:
+        args.opponent_simulations = args.simulations
     if min(args.pairs, args.batch_pairs, args.threads, args.simulations, args.opponent_simulations) < 1:
         parser.error("expected positive counts")
     if (args.cuda_service is None) != (args.torch_weights is None):
@@ -353,7 +355,7 @@ def main(argv=None):
     with opponent_runtime(args) as (runtime, backend):
         metadata["opponent_backend"] = backend
         metadata["opponent_search"] = {"algorithm": "PUCT", "depth": 64, "world_pool": 3,
-                                       "chance_universes": 3, "cpuct": 0.4, "dynamic_fpu": True,
+                                       "cpuct": 0.4, "dynamic_fpu": True,
                                        "fpu_reduction": 0.02965}
         if args.torch_weights:
             metadata["opponent_torch_weights_sha256"] = digest(args.torch_weights)

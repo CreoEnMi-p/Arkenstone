@@ -145,7 +145,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     agent.transferred = true;
                     agent.external_model = Some(model);
                     agent.world_pool = 3;
-                    agent.chance_universes = 3;
                     agent.dynamic_fpu = true;
                     agent.cpuct = 0.4;
                     agent.fpu_reduction = 0.02965;

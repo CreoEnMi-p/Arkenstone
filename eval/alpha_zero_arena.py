@@ -182,15 +182,20 @@ class AwaySearch:
         entries, mapping = [], []
         for view, legal in positions:
             main = {i: self.bridge.main[i] for i in legal if i < RETURN or i == PASS}
-            returned = {i: self.bridge.returns[i] for i in legal if RETURN <= i < PASS}
-            entries.append((view, bits(main.values())))
-            root_idx = len(entries) - 1
-            discard_idx = None
+            hand = sum(view.players[view.active_player].tokens)
+            returned = ({i: self.bridge.returns[i] for i in legal if RETURN <= i < PASS}
+                        if hand >= 10 or not main else {})
+            main_idx = discard_idx = None
+            if main:
+                main_idx = len(entries)
+                entries.append((view, bits(main.values())))
             if returned:
+                discard_idx = len(entries)
                 entries.append((replace(view, phase=Phase.DISCARD_GEMS),
                                 bits(Action.DISCARD + c for colors in returned.values() for c in colors)))
-                discard_idx = len(entries) - 1
-            mapping.append((main, returned, root_idx, discard_idx))
+            if main_idx is None and discard_idx is None:
+                raise ValueError("nonterminal AlphaZero position has no policy action")
+            mapping.append((main, returned, main_idx, discard_idx))
         if not entries:
             return []
         backend = self.engine.backend
@@ -199,17 +204,14 @@ class AwaySearch:
                                    config.physics_enabled, color_entities=config.color_entities)
         logits, values = (output.tolist() for output in self.scorer.predict(tok, mask))
         result = []
-        for main, returned, root_idx, discard_idx in mapping:
-            priors = {i: logits[root_idx][action] for i, action in main.items()}
-            if returned:
-                # Use the existing discard head for voluntary returns. Align
-                # the two heads' logit scales against their own legal maxima.
-                main_max = max(priors.values())
-                colors = {c for combination in returned.values() for c in combination}
-                ret_max = max(logits[discard_idx][Action.DISCARD + c] for c in colors)
-                for i, cs in returned.items():
-                    priors[i] = main_max - ret_max + sum(logits[discard_idx][Action.DISCARD + c] for c in cs) / len(cs)
-            result.append((_softmax(priors), float(values[root_idx])))
+        for main, returned, main_idx, discard_idx in mapping:
+            priors = {i: logits[main_idx][action] for i, action in main.items()}
+            # Aggregate the discard head's raw logits. Scaling its maximum
+            # to the main head would give every return an artificial bonus.
+            for i, colors in returned.items():
+                priors[i] = sum(logits[discard_idx][Action.DISCARD + c] for c in colors) / len(colors)
+            value_idx = main_idx if main_idx is not None else discard_idx
+            result.append((_softmax(priors), float(values[value_idx])))
         return result
 
     def choose(self, positions):
@@ -219,9 +221,9 @@ class AwaySearch:
         views = [self.bridge.view(world) for world, _, _ in positions]
         scores = self.evaluate([(view, legal) for view, (_, legal, _) in zip(views, positions, strict=True)])
         roots = []
-        for view, (world, legal, rng), (dist, value) in zip(views, positions, scores, strict=True):
+        for view, (world, _, rng), (dist, value) in zip(views, positions, scores, strict=True):
             priors = tuple(dist.get(i, 0.0) for i in range(PASS + 1))
-            req = SearchRequest(view, bits(legal), SimpleNamespace(probabilities=priors, value=value),
+            req = SearchRequest(view, bits(dist), SimpleNamespace(probabilities=priors, value=value),
                                 rng, self.engine.search)
             root = _Root(req)
             pool = [(self.bridge.sample_world(world, view, rng), rng.randrange(1, 2**31))
@@ -303,6 +305,8 @@ def play(bridge, search, opponent, specs, initialize, audit):
     draws = [Random(seed ^ 0x93E3723A) for seed, _, _ in specs]
     opponent.reset([seed for _, seed, _ in specs])
     timings = [[0.0, 0.0] for _ in specs]
+    returns = [[0, 0] for _ in specs]
+    voluntary_returns = [[0, 0] for _ in specs]
     alive = list(range(len(specs)))
     checks = 0
     while alive:
@@ -334,18 +338,31 @@ def play(bridge, search, opponent, specs, initialize, audit):
             chosen[i] = action
             timings[i][actor] += seconds
         for i in alive:
-            worlds[i] = bridge.advance(worlds[i], chosen[i], draws[i].randrange(1, 2**31))
+            world, move = worlds[i], chosen[i]
+            if RETURN <= move < PASS:
+                returns[i][world.actor] += 1
+                hand = int(world.board[PLAYER_TOKENS][world.actor, :6].sum())
+                if hand <= 9:
+                    voluntary_returns[i][world.actor] += 1
+                    if world.actor == specs[i][2]:
+                        legal = bridge.game.getValidMoves(world.board, world.actor)
+                        if legal[:RETURN].any() or legal[PASS]:
+                            raise ValueError("Arkenstone voluntarily returned gems below the hand limit")
+            worlds[i] = bridge.advance(world, move, draws[i].randrange(1, 2**31))
         alive = [i for i in alive if not np.any(bridge.game.getGameEnded(worlds[i].board, worlds[i].actor))]
         if any(worlds[i].turn >= TURN_LIMIT for i in alive):
             raise ValueError("native AlphaZero referee exceeded its turn cap")
     games = []
-    for world, (seed, _, seat), timing in zip(worlds, specs, timings, strict=True):
+    for world, (seed, _, seat), timing, returned, voluntary in zip(
+        worlds, specs, timings, returns, voluntary_returns, strict=True,
+    ):
         result = bridge.game.getGameEnded(world.board, world.actor)[seat]
         scores = [int(bridge.game.getScore(world.board, i)) for i in (0, 1)]
         games.append({"board_seed": seed, "contender_seat": seat, "scores": scores, "turns": world.turn,
                       "outcome": "wins" if result == 1 else "losses" if result == -1 else "draws",
                       "reason": "native_turn_limit" if max(scores) < 15 else "score", "score_diff": scores[seat]-scores[1-seat],
-                      "policy_seconds_by_seat": timing})
+                      "policy_seconds_by_seat": timing, "returns_by_seat": returned,
+                      "returns_below_limit_by_seat": voluntary})
     return games, checks
 
 
@@ -466,13 +483,14 @@ def main(argv=None):
     parser.add_argument("--pairs", type=int, default=100)
     parser.add_argument("--seed", type=int, default=40122201)
     parser.add_argument("--batch-pairs", type=int, default=8)
-    parser.add_argument("--opponent-simulations", type=int, default=800)
+    parser.add_argument("--simulations", type=int, default=256)
+    parser.add_argument("--opponent-simulations", type=int, default=256)
     parser.add_argument("--opponent-workers", type=int, default=8)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--audit", action="store_true")
     args = parser.parse_args(argv)
-    if min(args.pairs, args.batch_pairs, args.opponent_simulations, args.opponent_workers) < 1:
+    if min(args.pairs, args.batch_pairs, args.simulations, args.opponent_simulations, args.opponent_workers) < 1:
         parser.error("expected positive counts")
 
     from numba import njit
@@ -490,7 +508,7 @@ def main(argv=None):
     from torch import load
 
     catalog = Catalog.load(args.cards, args.nobles)
-    engine = Arkenstone(catalog, args.checkpoint, args.device, args.amp)
+    engine = Arkenstone(catalog, args.checkpoint, args.device, args.amp, args.simulations)
     bridge = Bridge(catalog, SplendorGame(), SplendorLogic)
     search = AwaySearch(engine, bridge)
     weights = args.repo / "splendor" / "pretrained_2players.pt"
@@ -506,10 +524,11 @@ def main(argv=None):
                  "forced_playouts_k": 1.5, "no_mem_optim": False}
 
     metadata = {"rules": "alpha-zero-general native two-player", "seed": args.seed, "device": args.device,
-                "amp": args.amp, "audit": args.audit, "simulations": 64, "determinization_pool": 4,
+                "amp": args.amp, "audit": args.audit, "simulations": args.simulations, "determinization_pool": 4,
                 "opponent_simulations": args.opponent_simulations, "opponent_backend": "ONNX Runtime CPUExecutionProvider",
                 "opponent_temperature": 0, "opponent_universes": source["universes"],
                 "opponent_workers": args.opponent_workers, "batch_pairs": args.batch_pairs,
+                "opponent_reuses_tree_across_turns": True, "return_hand_threshold": 10,
                 "weights_sha256": digest(weights), "checkpoint_sha256": digest(args.checkpoint)}
     schedule = paired_schedule(args.seed, args.pairs)
     games, checks = [], 0
