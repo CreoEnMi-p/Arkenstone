@@ -1,7 +1,8 @@
 """Continuous Gumbel AlphaZero self-play with randomized playout caps."""
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import asdict, replace
 from fractions import Fraction
@@ -23,9 +24,10 @@ from agents.neural import NeuralAgent
 from engine import ACTION_COUNT
 from engine.catalog_cli import load_catalog
 from engine.native import NativeBackend, add_backend_arg, load_native
+from nn.compact import COMPACT_BYTES, CompactExpansion
 from nn.checkpoints import load_checkpoint, save_checkpoint, with_plans
 from nn.models import PLAN_MODES, ModelConfig, Prediction, build_model
-from nn.native_inference import LeafEvaluator, NativeEvaluator, measured
+from nn.native_inference import LeafEvaluator, NativeEvaluator, PipelineEvaluator, measured
 from nn.plan_encoding import PLAN_FIRST
 from search.cli import add_search_tuning_args
 from search.endgame import private_finish_cards, solve_endgame
@@ -36,6 +38,7 @@ from .common import (add_model_args, add_runtime_args, argument_metadata, auxili
                      configure_runtime, model_config, write_json)
 from .continuous import self_play_pool
 from .data import Batch, Frame, entity_ids, next_opponent_actions
+from .learner import AsyncLearner
 from .parallel import GameSpec, NativeGames, ParallelGames, Request, batch_inputs
 from .replay import ReplayCredit, ReplayRing
 from .signals import (EXPERIMENT, RolloutHeads, Signals, configure_distributions, masked_class_loss,
@@ -175,6 +178,7 @@ def _collect(pool, model, args, search, rng, *, evaluator=None, signals=Signals(
     positions = sum(game.micro_steps for game in games)
     return episodes, {
         "games": len(games), "positions": positions, "seconds": elapsed,
+        "mean_rounds": sum(min(game.episode.completed) for game in games) / len(games),
         "games_per_second": len(games) / elapsed, "games_per_minute": len(games) * 60 / elapsed,
         "positions_per_second": positions / elapsed,
         "simulations_per_second": telemetry["simulations"] / elapsed,
@@ -207,12 +211,31 @@ def _losses(prediction, batch, policy, policy_mask, signals=Signals()):
     return policy_loss, value_loss, horizon, score
 
 
-def _update(model, replay, optimizer, scheduler, args, device, steps, *, signals=None, heads=None, ema=None):
+@torch.inference_mode()
+def _fresh_value_loss(model, replay, positions, device, *, amp, expansion=None):
+    if not model.config.wdl:
+        return None
+    batch = replay.recent_value_batch(positions, 128, device)
+    if batch is None:
+        return None
+    tokens, masks, outcomes = batch
+    if expansion is not None:
+        tokens = expansion(tokens)
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
+        prediction, *_ = model.training_outputs(tokens, masks)
+    return terminal_value_loss(prediction.value, outcomes, None, wdl=True, weight=0).item()
+
+
+def _update(model, replay, optimizer, scheduler, args, device, steps, *, signals=None, heads=None, ema=None, profile=None):
     if signals is None:
         signals = Signals(wdl=model.config.wdl, hl_gauss=model.config.hl_gauss)
     model.train()
-    totals = Counter()
+    totals = defaultdict(list)
+    timings = []
+    asynchronous = getattr(args, "pipeline", False) and not args.sync_train
     for _ in range(steps):
+        events = (tuple(torch.cuda.Event(enable_timing=True) for _ in range(2))
+                  if profile is not None and device.type == "cuda" else ())
         batch, policy, mask = replay.sample(args.batch_size, device)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.amp):
             prediction, plan_values, context, entities = model.training_outputs(batch.tokens, batch.masks)
@@ -222,11 +245,11 @@ def _update(model, replay, optimizer, scheduler, args, device, steps, *, signals
         if ownership is not None:
             ownership_loss = masked_class_loss(ownership, batch.ownership)
             loss = loss + signals.ownership_weight * ownership_loss
-            totals["ownership_loss"] += ownership_loss.item()
+            totals["ownership_loss"].append(ownership_loss.detach())
         if opponent is not None:
             opponent_loss = masked_class_loss(opponent, batch.opp_actions)
             loss = loss + signals.opp_policy_weight * opponent_loss
-            totals["opp_policy_loss"] += opponent_loss.item()
+            totals["opp_policy_loss"].append(opponent_loss.detach())
         if plan_values is not None:
             # Outcome of the played continuation, conditioned on agreeing with
             # the route's first action. Unplayed routes have no outcome label.
@@ -235,19 +258,33 @@ def _update(model, replay, optimizer, scheduler, args, device, steps, *, signals
             errors = (plan_values - batch.outcomes[:, None]).square()
             plan_loss = (errors * played).sum() / played.sum().clamp_min(1)
             loss = loss + 0.1 * plan_loss
-            totals["plan_loss"] += plan_loss.item()
+            totals["plan_loss"].append(plan_loss.detach())
         optimizer.zero_grad(set_to_none=True)
+        if events:
+            events[0].record()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(chain(model.parameters(), heads.parameters()) if heads is not None
                                       else model.parameters(), 1.0)
         optimizer.step()
+        if events:
+            events[1].record()
         scheduler.step()
         if ema is not None:
             update_ema(ema, model, signals.ema_decay)
         for name, value in (("loss", loss), ("policy_loss", policy_loss), ("value_loss", value_loss),
                             ("horizon_loss", horizon), ("score_diff_loss", score)):
-            totals[name] += value.item()
-    return {name: total / steps for name, total in totals.items()}
+            totals[name].append(value.detach())
+        if events:
+            timings.append(events)
+        if not asynchronous:
+            for values in totals.values():
+                values[-1] = values[-1].item()
+    losses = {name: (torch.stack(values).sum().item() if asynchronous else sum(values)) / steps
+              for name, values in totals.items()}
+    if timings:
+        profile["adamw_backward"] += sum(round(start.elapsed_time(end) * 1_000_000)
+                                         for start, end in timings)
+    return losses
 
 
 def _evaluate(pool, model, reference, args, search, seed):
@@ -381,10 +418,16 @@ def _parse(argv):
                         help="Deprecated static search-prior experiment")
     parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=False,
                         help="Overlap alternate native search waves with CUDA inference")
-    parser.add_argument("--pool-slots", type=int, default=0,
-                        help="Continuous Rust self-play slots (0 uses the synchronous collector)")
+    parser.add_argument("--pool-slots", type=int,
+                        help="Total continuous Rust self-play slots (0 uses the original collector)")
+    parser.add_argument("--pipeline", action="store_true",
+                        help="Use CUDA A/B self-play and compact replay with an asynchronous learner")
+    parser.add_argument("--sync-train", action="store_true",
+                        help="Keep learner updates at the wave boundary")
+    parser.add_argument("--profile-trace", type=Path,
+                        help="Save a short torch.profiler CPU/CUDA trace from the first continuous wave")
     parser.add_argument("--wave-samples", type=int, default=1, help="Simulations per surviving root action per wave")
-    parser.add_argument("--inference-batch", type=int, default=256, help="Capacity of the direct-write inference buffers")
+    parser.add_argument("--inference-batch", type=int, help="Inference batch capacity per lane")
     parser.add_argument("--compile", action="store_true", help="Compile fixed-width CUDA leaf inference")
     parser.add_argument("--unpadding", action="store_true", help="Run Color-Attention on present entities only")
     parser.add_argument("--profile", action="store_true", help="Record native CPU and CUDA stage timings")
@@ -412,7 +455,7 @@ def _parse(argv):
     parser.add_argument("--num-workers", type=int)
     parser.add_argument("--games-per-wave", type=int)
     parser.add_argument("--waves", type=int, help="Target total waves, including any resumed waves")
-    parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--batch-size", type=int)
     parser.add_argument("--lr", type=float, default=2e-4)
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--decay-steps", type=int, default=50_000)
@@ -433,6 +476,15 @@ def _parse(argv):
     parser.add_argument("--final-eval-seed", type=int, default=958193)
     parser.add_argument("--final-eval", action=argparse.BooleanOptionalAction, default=True)
     args = parser.parse_args(argv)
+    args.profile = args.profile or bool(args.profile_trace)
+    if args.pool_slots is None:
+        args.pool_slots = (8 if args.smoke else 2048) if args.pipeline else 0
+    if args.inference_batch is None:
+        args.inference_batch = min(2048, max(1, (args.pool_slots + 1) // 2)) if args.pipeline else 256
+    if args.batch_size is None:
+        args.batch_size = (32 if args.smoke else 512) if args.pipeline else 128
+    if args.games_per_wave is None and args.pipeline and not args.smoke:
+        args.games_per_wave = args.pool_slots
     for name, smoke, regular in (("waves", 2, 100), ("games_per_wave", 4, 16),
                                  ("warmup_games", 2, 32), ("fast_simulations", 4, 16),
                                  ("deep_simulations", 16, 128), ("eval_games", 2, 16),
@@ -503,6 +555,8 @@ def _training_contract(args, catalog, signals=Signals()):
         value = getattr(args, name, default)
         if value != default:
             contract[name] = value
+    if getattr(args, "pipeline", False):
+        contract.update(pipeline=True, sync_train=args.sync_train)
     return contract
 
 
@@ -588,13 +642,19 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("the pool, wave scheduling and buffered inference require the Rust backend")
     if (args.pool_slots or args.wave_samples != 1 or args.compile or args.unpadding) and not hasattr(native, "SelfPlayPool"):
         parser.error("rebuild the Rust extension for continuous or buffered inference")
+    if args.pipeline and (device.type != "cuda" or args.pool_slots < 2 or args.unpadding):
+        parser.error("--pipeline requires CUDA, at least two pool slots and dense model inference")
+    if args.pipeline and getattr(native, "COMPACT_OBSERVATION_BYTES", None) != COMPACT_BYTES:
+        parser.error("rebuild the Rust extension for the compact observation ABI")
+    if args.profile_trace and (not args.pool_slots or device.type != "cuda"):
+        parser.error("--profile-trace requires a CUDA self-play pool")
     if args.double_buffer and (args.pool_slots or args.compile or args.unpadding):
         parser.error("--double-buffer applies to the original synchronous evaluator")
     native_cuda = native is not None and device.type == "cuda"
     if args.num_workers is None:
         args.num_workers = 4 if args.smoke else (16 if native_cuda else 8)
     if args.rust_threads is None and native_cuda:
-        args.rust_threads = 8
+        args.rust_threads = 16 if args.pipeline else 8
     reference_weights = _cpu_weights(reference)
 
     metadata = argument_metadata(args, source, device)
@@ -618,9 +678,17 @@ def main(argv: list[str] | None = None) -> None:
                                                        record_owners=bool(signals.ownership_weight)))
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    leaf_runtime = None
-    collection_evaluator = None
-    if args.pool_slots or args.compile or args.unpadding:
+    leaf_runtime = collection_evaluator = expansion = None
+    if args.pipeline:
+        expansion = CompactExpansion(catalog, physics=model.config.physics_enabled,
+                                     color=model.config.color_entities, device=device)
+        actor = deepcopy(model).requires_grad_(False).eval()
+        leaf_runtime = PipelineEvaluator(NeuralAgent(actor, amp=args.amp), args.inference_batch,
+                                         expansion=expansion, compile_model=args.compile, profile=args.profile)
+        if args.compile:
+            expansion = torch.compile(expansion, dynamic=False, fullgraph=True)
+            expansion(torch.zeros((args.batch_size, COMPACT_BYTES), device=device, dtype=torch.uint8))
+    elif args.pool_slots or args.compile or args.unpadding:
         try:
             agent = NeuralAgent(model, amp=args.amp)
             leaf_runtime = LeafEvaluator(agent, args.inference_batch, compile_model=args.compile, unpadding=args.unpadding)
@@ -630,24 +698,51 @@ def main(argv: list[str] | None = None) -> None:
         except ValueError as error:
             parser.error(str(error))
     started = perf_counter()
+    learner_context = AsyncLearner(device) if args.pipeline and not args.sync_train else nullcontext()
     try:
-        with ReplayRing(args.replay_capacity, mmap_path, window_scale=signals.replay_window_scale,
-                        seen=replay_seen) as replay, pool:
+        with (ReplayRing(args.replay_capacity, mmap_path, window_scale=signals.replay_window_scale,
+                         seen=replay_seen, expansion=expansion) as replay, pool, learner_context as learner):
             for wave in range(previous_wave + 1, args.waves + 1):
                 steps = 0
+                learner_profile = Counter() if args.profile else None
+
+                def update(count):
+                    with torch.profiler.record_function("learner_update") if args.profile else nullcontext():
+                        return _update(model, replay, optimizer, scheduler, args, device, count,
+                                       signals=signals, heads=heads, ema=ema, profile=learner_profile)
+
+                if learner is not None:
+                    learner.start_wave(update)
 
                 def credit_game(positions):
                     nonlocal fresh_games, steps
                     fresh_games += 1
                     if fresh_games >= args.warmup_games:
-                        steps += credit.earn(positions)
+                        earned = credit.earn(positions)
+                        steps += earned
+                        if learner is not None:
+                            learner.earn(earned)
 
+                wave_started = perf_counter()
+                previous_seen = replay.seen
                 if args.pool_slots:
-                    model.eval()
-                    collection = self_play_pool(
-                        backend, leaf_runtime, _game_specs(args, rng), args, search, replay, signals=signals,
-                        on_game=lambda _index, positions, _blob: credit_game(positions),
-                    )
+                    if args.pipeline:
+                        leaf_runtime.sync_weights(model)
+                    else:
+                        model.eval()
+                    trace = nullcontext()
+                    if args.profile_trace and wave == previous_wave + 1:
+                        args.profile_trace.parent.mkdir(parents=True, exist_ok=True)
+                        trace = torch.profiler.profile(
+                            activities=[torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA],
+                            schedule=torch.profiler.schedule(wait=16, warmup=4, active=8, repeat=1),
+                            on_trace_ready=lambda p: p.export_chrome_trace(str(args.profile_trace)),
+                        )
+                    with trace as profiler:
+                        collection = self_play_pool(
+                            backend, leaf_runtime, _game_specs(args, rng), args, search, replay, signals=signals,
+                            on_game=lambda _index, positions, _blob: credit_game(positions), trace=profiler,
+                        )
                     if not collection["games"]:
                         raise RuntimeError("the continuous self-play wave completed no games")
                 else:
@@ -657,8 +752,23 @@ def main(argv: list[str] | None = None) -> None:
                         replay.append(*episode)
                         credit_game(len(episode[0]))
                 completed += collection["games"]
-                losses = _update(model, replay, optimizer, scheduler, args, device, steps,
-                                 signals=signals, heads=heads, ema=ema)
+                # Probe the policy that generated the games. The frozen actor
+                # stays independent of any in-flight learner updates.
+                probe_model = leaf_runtime.agent.model if args.pipeline else model
+                collection["fresh_value_loss"] = _fresh_value_loss(
+                    probe_model, replay, replay.seen - previous_seen, device, amp=args.amp,
+                    expansion=leaf_runtime.expansion if args.pipeline else None,
+                )
+                tail_started = perf_counter()
+                losses = update(steps) if learner is None else learner.end_wave()
+                tail_seconds = perf_counter() - tail_started
+                pipeline_seconds = perf_counter() - wave_started
+                if learner_profile is not None:
+                    collection.setdefault("profile_ns", {}).update(learner_profile)
+                collection.update(learner_tail_seconds=tail_seconds, pipeline_seconds=pipeline_seconds,
+                                  pipeline_positions_per_second=collection["positions"] / pipeline_seconds,
+                                  pipeline_simulations_per_second=collection["simulations"] / pipeline_seconds,
+                                  pipeline_games_per_minute=60 * collection["games"] / pipeline_seconds)
                 entry = {"wave": wave, "total_games": completed, "replay_size": replay.size,
                          "replay_window": replay.window, "replay_seen": replay.seen,
                          "replay_credit": float(credit.balance), "optimizer_steps": steps,

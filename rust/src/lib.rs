@@ -779,10 +779,64 @@ impl SearchBatch {
     }
 }
 
+#[pyfunction]
+fn encode_compact_batch_into(
+    py: Python<'_>,
+    positions: Vec<(Py<NativeObservation>, Mask)>,
+    physics: bool,
+    color: bool,
+    mut tokens: PyReadwriteArray2<'_, u8>,
+    mut masks: PyReadwriteArray2<'_, bool>,
+) -> PyResult<()> {
+    let count = positions.len();
+    if tokens.as_array().dim() != (count, encoding::COMPACT_BYTES)
+        || masks.as_array().dim() != (count, ACTIONS)
+    {
+        return Err(invalid("invalid compact encoding buffers"));
+    }
+    let rows: Vec<_> = positions
+        .iter()
+        .map(|(obs, mask)| (&obs.get().0, *mask))
+        .collect();
+    for &(obs, mask) in &rows {
+        if obs.position.players.len() != 2
+            || obs.viewer != obs.position.active
+            || mask == 0
+            || mask >> ACTIONS != 0
+            || obs.position.target != 15
+            || obs.position.turn > u16::MAX as usize
+        {
+            return Err(invalid(
+                "compact encoding requires an active two-player 15-point observation",
+            ));
+        }
+        encoding::validate_compact(&obs.catalog).map_err(invalid)?;
+    }
+    let tokens = tokens
+        .as_slice_mut()
+        .map_err(|_| invalid("tokens must be contiguous"))?;
+    let masks = masks
+        .as_slice_mut()
+        .map_err(|_| invalid("masks must be contiguous"))?;
+    py.allow_threads(|| {
+        pool().install(|| {
+            tokens
+                .par_chunks_mut(encoding::COMPACT_BYTES)
+                .zip(masks.par_chunks_mut(ACTIONS))
+                .zip(rows.into_par_iter())
+                .for_each(|((out, legal), (obs, mask))| {
+                    encoding::encode_compact(obs, mask, physics, color, out, legal);
+                })
+        })
+    });
+    Ok(())
+}
+
 #[pymodule]
 fn _arkenstone_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("API_VERSION", 3)?;
     module.add("COLOR_ENCODING_VERSION", 1)?;
+    module.add("COMPACT_OBSERVATION_BYTES", encoding::COMPACT_BYTES)?;
     module.add_class::<NativeCatalog>()?;
     module.add_class::<NativeObservation>()?;
     module.add_class::<NativeWorld>()?;
@@ -791,6 +845,7 @@ fn _arkenstone_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(self_play::self_play_root_priors, module)?)?;
     module.add_function(wrap_pyfunction!(encode_batch, module)?)?;
     module.add_function(wrap_pyfunction!(encode_batch_into, module)?)?;
+    module.add_function(wrap_pyfunction!(encode_compact_batch_into, module)?)?;
     module.add_function(wrap_pyfunction!(configure_threads, module)?)?;
     module.add_function(wrap_pyfunction!(rust_threads, module)?)?;
     Ok(())

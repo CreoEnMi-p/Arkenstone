@@ -118,6 +118,8 @@ Replay Ring 默认在内存中保留最近 50 万个位置。`--replay-mmap DIR`
 
 训练用 `last.pt` 续训，另按波次原子保存 `wave-XXXX.pt` 供离线竞技场对比。`--keep-last` 默认保留最近 3 份编号快照，设为 0 时关闭编号留档。`best.pt` 按固定配对种子的选模成绩独立保存，分数严格提高才更新。`--reference-weight` 指定冻结快照对手的权重，默认 0.5。已能稳定击败 Greedy 时，可用 `--reference-weight 0.8` 增加冻结快照在选模中的影响。续训沿用原权重，编号快照保留数量可调整。 新训练使用没有 Gumbel-AZ 产物的输出目录。继续写入原目录时，使用该目录的 `last.pt`，且目录中的编号快照和日志须与该断点同步或更早。
 
+CUDA 训练可通过 `--backend rust --pipeline --compile` 启用双池自博弈、紧凑回放和异步更新。配置、同步对照和硬件实测见 [Issue #36 流水线说明](docs/issue36-pipeline.md)。
+
 ## 多卡规划与计划引导搜索
 
 ```powershell

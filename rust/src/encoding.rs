@@ -691,3 +691,157 @@ fn public_tier_and_color_rows(obs: &Observation, seats: [usize; 2], tokens: &mut
 fn indicator(value: bool) -> f32 {
     u8::from(value) as f32
 }
+
+// Compact observation ABI shared with nn/compact.py. Indices are one-based,
+// zero denotes absence. Physics uses signed little-endian integers before
+// normalization; public unseen-tier sums use unsigned little-endian integers.
+const CARD_SLOTS: usize = MARKET + 2 * RESERVE_LIMIT;
+const PLAYER_BYTES: usize = 15;
+const BANK_BYTES: usize = 20;
+const NOBLE_OFFSET: usize = 2 * CARD_SLOTS;
+const PLAYER_OFFSET: usize = NOBLE_OFFSET + MAX_NOBLES;
+const BANK_OFFSET: usize = PLAYER_OFFSET + 2 * PLAYER_BYTES;
+const PHYSICS_OFFSET: usize = BANK_OFFSET + BANK_BYTES;
+const CLOCK_OFFSET: usize = PHYSICS_OFFSET + CARD_SLOTS * 16;
+const TIER_OFFSET: usize = CLOCK_OFFSET + 24;
+pub const COMPACT_BYTES: usize = TIER_OFFSET + 72;
+
+pub fn validate_compact(catalog: &Catalog) -> Result<(), &'static str> {
+    if catalog.cards.len() > 254
+        || catalog.nobles.len() > 254
+        || catalog
+            .cards
+            .iter()
+            .any(|c| !(0..=15).contains(&c.points) || c.cost.iter().any(|x| !(0..=15).contains(x)))
+        || catalog.nobles.iter().any(|n| {
+            !(0..=15).contains(&n.points) || n.requirements.iter().any(|x| !(0..=15).contains(x))
+        })
+    {
+        return Err("compact observations require at most 254 cards and nobles, with points and costs within 0..15");
+    }
+    Ok(())
+}
+
+pub fn encode_compact(
+    obs: &Observation,
+    mask: Mask,
+    domain: bool,
+    color: bool,
+    out: &mut [u8],
+    legal: &mut [bool],
+) {
+    let pos = &obs.position;
+    let seats = [obs.viewer, 1 - obs.viewer];
+    let pending = pos.payment.map(|payment| payment.action);
+    let prior = domain.then(|| seats.map(|seat| cached_physics(obs, seat)));
+    out.fill(0);
+    legal.fill(false);
+    for action in actions(mask) {
+        legal[action] = true;
+    }
+    let id = |index: Option<usize>| index.map_or(0, |index| (index + 1) as u8);
+    let estimates = |slot: usize, values: [Option<i64>; 4], out: &mut [u8]| {
+        let mut offset = PHYSICS_OFFSET + slot * 16;
+        for value in values {
+            write_estimate(out, &mut offset, value);
+        }
+    };
+    for (slot, &index) in pos.market.iter().enumerate() {
+        if let Some(index) = index {
+            out[slot] = id(Some(index));
+            out[CARD_SLOTS + slot] = obs.catalog.cards[index].level as u8
+                | (u8::from(pending == Some(BUY_MARKET + slot)) << 3);
+            if let Some([own, other]) = &prior {
+                estimates(
+                    slot,
+                    [
+                        own.market_turns[slot],
+                        other.market_turns[slot],
+                        own.blocks[slot],
+                        other.blocks[slot],
+                    ],
+                    out,
+                );
+            }
+        }
+    }
+    for (relative, seat) in seats.into_iter().enumerate() {
+        let player = &pos.players[seat];
+        for (index, reserve) in player.reserves.iter().enumerate() {
+            let slot = (if relative == 0 { OWN } else { OPP }) + index;
+            out[slot] = id(reserve.card);
+            out[CARD_SLOTS + slot] = reserve.level as u8
+                | (u8::from(reserve.hidden) << 2)
+                | (u8::from(relative == 0 && pending == Some(BUY_RESERVED + index)) << 3);
+            if let Some(prior) = &prior {
+                let mut values = [None; 4];
+                values[relative] = prior[relative].reserved_turns[index];
+                estimates(slot, values, out);
+            }
+        }
+        let row = &mut out[PLAYER_OFFSET + relative * PLAYER_BYTES..][..PLAYER_BYTES];
+        for (cell, &count) in row
+            .iter_mut()
+            .zip(player.tokens.iter().chain(&player.bonuses))
+        {
+            *cell = count as u8;
+        }
+        row[11] = player.score as u8;
+        row[12] = player.purchased.len() as u8;
+        row[13] = player.reserves.len() as u8;
+        row[14] = player.nobles.len() as u8;
+        if let Some(prior) = &prior {
+            let clock = &prior[relative].clock;
+            let progress = clock
+                .projected
+                .zip(prior[0].clock.projected)
+                .map(|(theirs, own)| theirs - own);
+            let mut offset = CLOCK_OFFSET + relative * 12;
+            for value in [clock.lower, clock.projected, progress] {
+                write_estimate(out, &mut offset, value);
+            }
+        }
+    }
+    for (cell, &index) in out[NOBLE_OFFSET..PLAYER_OFFSET].iter_mut().zip(&pos.nobles) {
+        *cell = id(index);
+    }
+    let bank = &mut out[BANK_OFFSET..PHYSICS_OFFSET];
+    for (cell, count) in bank.iter_mut().zip(pos.bank) {
+        *cell = count as u8;
+    }
+    for (cell, count) in bank[6..].iter_mut().zip(obs.deck_sizes) {
+        *cell = count as u8;
+    }
+    bank[9] = pos.phase as u8;
+    bank[10..12].copy_from_slice(&(pos.turn as u16).to_le_bytes());
+    bank[12] = u8::from(obs.viewer == pos.first);
+    bank[13] = pos.passes as u8;
+    if let Some(payment) = pos.payment {
+        for (cell, count) in bank[14..].iter_mut().zip(payment.tokens) {
+            *cell = count as u8;
+        }
+    }
+    if color {
+        let tiers = unseen_tiers(obs);
+        for (row, tier) in out[TIER_OFFSET..]
+            .as_chunks_mut::<24>()
+            .0
+            .iter_mut()
+            .zip(tiers)
+        {
+            for (cell, value) in row.as_chunks_mut::<2>().0.iter_mut().zip(
+                [tier.count, tier.high_points]
+                    .into_iter()
+                    .chain(tier.by_color)
+                    .chain(tier.costs),
+            ) {
+                cell.copy_from_slice(&(value as u16).to_le_bytes());
+            }
+        }
+    }
+}
+
+fn write_estimate(out: &mut [u8], offset: &mut usize, value: Option<i64>) {
+    out[*offset..*offset + 4].copy_from_slice(&(value.unwrap_or(-10) as i32).to_le_bytes());
+    *offset += 4;
+}

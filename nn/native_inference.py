@@ -13,12 +13,13 @@ from engine import ACTION_COUNT
 from .models import EntityAttentionActorCritic, HORIZONS, MLPActorCritic, Prediction
 
 
-def measured(profile, stage, function, *args, **kwargs):
+def measured(profile, stage, function, /, *args, **kwargs):
     if profile is None:
         return function(*args, **kwargs)
     start = perf_counter_ns()
     try:
-        return function(*args, **kwargs)
+        with torch.profiler.record_function(stage):
+            return function(*args, **kwargs)
     finally:
         profile[stage] += perf_counter_ns() - start
 
@@ -195,6 +196,11 @@ class NativeEvaluator:
         return self.launch(tokens, masks, root=True).result()
 
 
+def _record_pool_cuda(profile, events):
+    for stage, start, end in zip(("h2d", "forward", "d2h"), events, events[1:]):
+        profile[f"pool_{stage}"] += round(start.elapsed_time(end) * 1_000_000)
+
+
 class LeafEvaluator:
     """Run one combined root/leaf inference batch with reusable buffers.
 
@@ -232,8 +238,8 @@ class LeafEvaluator:
         self.inference_rows = 0
         self.valid_rows = 0
 
-    def evaluate(self, count):
-        return tuple(head.numpy() for head in self._evaluate(count, root=False))
+    def evaluate(self, count, *, profile=None):
+        return tuple(head.numpy() for head in self._evaluate(count, root=False, profile=profile))
 
     def evaluate_root(self, count):
         """Return all heads from the unpadded model as views of the host buffer."""
@@ -242,7 +248,7 @@ class LeafEvaluator:
         return Prediction(*self._evaluate(count, root=True))
 
     @torch.inference_mode()
-    def _evaluate(self, count, *, root):
+    def _evaluate(self, count, *, root, profile=None):
         if not 0 < count <= self.capacity:
             raise ValueError("inference row count is outside the buffer")
         width = self.capacity if self.fixed else count
@@ -250,9 +256,15 @@ class LeafEvaluator:
             self.tokens[count:width].copy_(self.tokens[:1].expand(width - count, -1, -1))
             self.masks[count:width].copy_(self.masks[:1].expand(width - count, -1))
         x, masks = self.device_tokens[:width], self.device_masks[:width]
+        events = ()
+        if profile is not None and self.agent.device.type == "cuda":
+            events = tuple(torch.cuda.Event(enable_timing=True) for _ in range(4))
+            events[0].record()
         if self.agent.device.type == "cuda":
             x.copy_(self.tokens[:width], non_blocking=True)
             masks.copy_(self.masks[:width], non_blocking=True)
+        if events:
+            events[1].record()
         with torch.autocast(self.agent.device.type, dtype=torch.bfloat16, enabled=self.agent.amp,
                             cache_enabled=False):
             if self.unpadding:
@@ -263,7 +275,14 @@ class LeafEvaluator:
         sizes = [head.numel() for head in live]
         output = self.output[:sum(sizes)]
         # A single blocking copy also fences reuse of the pinned inputs.
-        output.copy_(torch.cat(tuple(head.flatten() for head in live)), non_blocking=False)
+        result = torch.cat(tuple(head.flatten() for head in live))
+        if events:
+            events[2].record()
+        output.copy_(result, non_blocking=bool(events))
+        if events:
+            events[3].record()
+            events[3].synchronize()
+            _record_pool_cuda(profile, events)
         self.inference_rows += width
         self.valid_rows += count
         return tuple(part.view_as(head) for part, head in zip(output.split(sizes), live, strict=True))
@@ -284,3 +303,102 @@ class LeafEvaluator:
             for head, batch in zip(heads, selected, strict=True):
                 head.index_copy_(0, rows, batch)
         return heads
+
+
+class _InferenceLane:
+    def __init__(self, capacity, shape, dtype, *, profile):
+        self.tokens = torch.empty((capacity, *shape), dtype=dtype, pin_memory=True)
+        self.masks = torch.empty((capacity, ACTION_COUNT), dtype=torch.bool, pin_memory=True)
+        self.output = torch.empty(capacity * (ACTION_COUNT + 1), dtype=torch.float32, pin_memory=True)
+        self.token_view = self.tokens.numpy()
+        self.mask_view = self.masks.numpy()
+        self.ready = torch.cuda.Event(enable_timing=profile)
+        self.events = tuple(torch.cuda.Event(enable_timing=True) for _ in range(3)) if profile else ()
+        self.count = 0
+
+
+class PipelineEvaluator:
+    """Two pinned lanes sharing a fixed-shape graph on one inference stream."""
+
+    def __init__(self, agent, capacity, *, expansion=None, compile_model=False, profile=False):
+        from .compact import COMPACT_BYTES
+        from .encoding import PHYSICS_WIDTH, RAW_WIDTH
+
+        self.agent = agent
+        self.capacity = capacity
+        self.stream = torch.cuda.Stream(device=agent.device)
+        self.stream.wait_stream(torch.cuda.current_stream(agent.device))
+        self.inference_rows = self.valid_rows = 0
+        shape, dtype = ((COMPACT_BYTES,), torch.uint8) if expansion is not None else (
+            (agent.model.config.entity_rows, RAW_WIDTH + PHYSICS_WIDTH), torch.float32,
+        )
+        self.lanes = tuple(_InferenceLane(capacity, shape, dtype, profile=profile) for _ in range(2))
+        self.expansion = expansion
+        self.x = torch.zeros((capacity, *shape), dtype=dtype, device=agent.device)
+        self.m = torch.ones((capacity, ACTION_COUNT), dtype=torch.bool, device=agent.device)
+        # Own the graph and its static buffers. Dynamo's graph trees manage
+        # output lifetimes for a different (single-stream) call contract.
+        self.forward = (torch.compile(self._forward, dynamic=False, fullgraph=True)
+                        if compile_model else self._forward)
+        self.graph = torch.cuda.CUDAGraph()
+        self._capture()
+
+    def _forward(self, x, masks):
+        if self.expansion is not None:
+            x = self.expansion(x)
+        logits, value = self.agent.model(x, masks)[:2]
+        return torch.cat((logits.float().flatten(), value.float()))
+
+    @torch.inference_mode()
+    def _capture(self):
+        self.stream.wait_stream(torch.cuda.current_stream(self.agent.device))
+        with torch.cuda.stream(self.stream), torch.autocast(
+            "cuda", dtype=torch.bfloat16, enabled=self.agent.amp, cache_enabled=False,
+        ):
+            for _ in range(3):
+                self.forward(self.x, self.m)
+            self.stream.synchronize()
+            with torch.cuda.graph(self.graph, stream=self.stream, capture_error_mode="thread_local"):
+                self.output = self.forward(self.x, self.m)
+
+    @torch.inference_mode()
+    def launch(self, lane, count):
+        if lane.count or not 0 < count <= self.capacity:
+            raise ValueError("invalid pipeline batch or inference lane still in use")
+        lane.count = count
+        self.inference_rows += self.capacity
+        self.valid_rows += count
+        # Separate host lanes let Rust write into B while the stream owns A.
+        with torch.cuda.stream(self.stream):
+            if lane.events:
+                lane.events[0].record()
+            self.x[:count].copy_(lane.tokens[:count], non_blocking=True)
+            self.m[:count].copy_(lane.masks[:count], non_blocking=True)
+            if lane.events:
+                lane.events[1].record()
+            if count != self.capacity:
+                self.x[count:].copy_(self.x[:1].expand(self.capacity - count, *self.x.shape[1:]))
+                self.m[count:].copy_(self.m[:1].expand(self.capacity - count, ACTION_COUNT))
+            self.graph.replay()
+            if lane.events:
+                lane.events[2].record()
+            lane.output.copy_(self.output, non_blocking=True)
+            lane.ready.record()
+
+    def result(self, lane, profile):
+        lane.ready.synchronize()
+        if profile is not None:
+            _record_pool_cuda(profile, (*lane.events, lane.ready))
+        count = lane.count
+        lane.count = 0
+        boundary = self.capacity * ACTION_COUNT
+        return (lane.output[:count * ACTION_COUNT].view(count, ACTION_COUNT).numpy(),
+                lane.output[boundary:boundary + count].numpy())
+
+    @torch.no_grad()
+    def sync_weights(self, model):
+        # Preserve captured parameter addresses. All inference from the
+        # preceding wave is fenced before publishing the next snapshot.
+        with torch.cuda.stream(self.stream):
+            self.agent.model.load_state_dict(model.state_dict())
+        self.stream.synchronize()
