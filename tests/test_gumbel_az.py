@@ -1,6 +1,8 @@
 import json
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,7 +11,7 @@ torch = pytest.importorskip("torch")
 from nn.checkpoints import load_checkpoint, save_checkpoint
 from nn.models import ModelConfig, Prediction, build_model
 from train.data import Batch
-from train.gumbel_az import _losses, _parse, _prune_waves, _selection_score, main
+from train.gumbel_az import _fresh_value_loss, _losses, _parse, _prune_waves, _selection_score, main
 from train.replay import ReplayCredit, ReplayRing
 
 
@@ -46,6 +48,28 @@ def test_replay_wrap_and_oversized_append_preserve_aligned_targets(mapped, tmp_p
             assert sorted(sample.actions.tolist()) == expected
             torch.testing.assert_close(policy[:, 0], sample.actions.float())
             torch.testing.assert_close(mask, sample.actions.remainder(2).bool())
+            recent, _, _ = replay.recent_value_batch(count, 8, torch.device("cpu"))
+            assert recent.flatten().tolist() == list(range(start + count - min(count, 4), start + count))
+
+
+def test_fresh_value_loss_scores_terminal_wdl_on_only_new_rows():
+    class MonitorModel:
+        config = ModelConfig("mlp", wdl=True)
+
+        def training_outputs(self, tokens, masks):
+            assert tokens.flatten().tolist() == [3., 4., 5.]
+            assert not torch.is_grad_enabled()
+            return (SimpleNamespace(value=logits),)
+
+    logits = torch.tensor([[1., 2., 3.], [1., 2., 3.], [3., 2., 1.]])
+    outcomes = torch.tensor([-1., 0., 1.])
+    with ReplayRing(4, window_scale=0.1) as replay:
+        for batch in (_batch(0, 3), replace(_batch(3, 3), outcomes=outcomes)):
+            replay.append(batch, torch.zeros(3, 2), torch.ones(3, dtype=torch.bool))
+        rng = torch.get_rng_state()
+        loss = _fresh_value_loss(MonitorModel(), replay, 3, torch.device("cpu"), amp=False)
+        assert torch.equal(torch.get_rng_state(), rng)
+    assert loss == pytest.approx(torch.nn.functional.cross_entropy(logits, outcomes.long() + 1).item())
 
 
 def test_replay_credit_carries_fractions_in_sample_units():
@@ -78,6 +102,7 @@ def test_resume_restores_model_optimizer_and_rng_while_rebuilding_replay(tmp_pat
         not torch.equal(value, initial.state_dict()[key]) for key, value in model.state_dict().items()
     )
     assert row["selection"]["seed"] == saved["progress"][0]["selection"]["seed"]
+    assert row["mean_rounds"] > 0 and row["fresh_value_loss"] is None
     _, best = load_checkpoint(resumed / "best.pt")
     assert best["training"]["wave"] in (1, 2)
     _, archive = load_checkpoint(resumed / "wave-0002.pt", load_training_state=True)

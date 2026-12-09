@@ -178,6 +178,7 @@ def _collect(pool, model, args, search, rng, *, evaluator=None, signals=Signals(
     positions = sum(game.micro_steps for game in games)
     return episodes, {
         "games": len(games), "positions": positions, "seconds": elapsed,
+        "mean_rounds": sum(min(game.episode.completed) for game in games) / len(games),
         "games_per_second": len(games) / elapsed, "games_per_minute": len(games) * 60 / elapsed,
         "positions_per_second": positions / elapsed,
         "simulations_per_second": telemetry["simulations"] / elapsed,
@@ -208,6 +209,21 @@ def _losses(prediction, batch, policy, policy_mask, signals=Signals()):
     score_targets = score_distribution(batch.score_diffs) if signals.hl_gauss else None
     horizon, score = auxiliary_losses(prediction, batch, score_targets=score_targets)
     return policy_loss, value_loss, horizon, score
+
+
+@torch.inference_mode()
+def _fresh_value_loss(model, replay, positions, device, *, amp, expansion=None):
+    if not model.config.wdl:
+        return None
+    batch = replay.recent_value_batch(positions, 128, device)
+    if batch is None:
+        return None
+    tokens, masks, outcomes = batch
+    if expansion is not None:
+        tokens = expansion(tokens)
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp):
+        prediction, *_ = model.training_outputs(tokens, masks)
+    return terminal_value_loss(prediction.value, outcomes, None, wdl=True, weight=0).item()
 
 
 def _update(model, replay, optimizer, scheduler, args, device, steps, *, signals=None, heads=None, ema=None, profile=None):
@@ -708,6 +724,7 @@ def main(argv: list[str] | None = None) -> None:
                             learner.earn(earned)
 
                 wave_started = perf_counter()
+                previous_seen = replay.seen
                 if args.pool_slots:
                     if args.pipeline:
                         leaf_runtime.sync_weights(model)
@@ -735,6 +752,13 @@ def main(argv: list[str] | None = None) -> None:
                         replay.append(*episode)
                         credit_game(len(episode[0]))
                 completed += collection["games"]
+                # Probe the policy that generated the games. The frozen actor
+                # stays independent of any in-flight learner updates.
+                probe_model = leaf_runtime.agent.model if args.pipeline else model
+                collection["fresh_value_loss"] = _fresh_value_loss(
+                    probe_model, replay, replay.seen - previous_seen, device, amp=args.amp,
+                    expansion=leaf_runtime.expansion if args.pipeline else None,
+                )
                 tail_started = perf_counter()
                 losses = update(steps) if learner is None else learner.end_wave()
                 tail_seconds = perf_counter() - tail_started

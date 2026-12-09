@@ -131,6 +131,7 @@ def test_continuous_training_applies_auxiliary_targets(backend, tmp_path):
     assert model.config.wdl and model.config.hl_gauss
     assert wave["games"] == 2 and wave["optimizer_steps"] > 0
     assert wave["ownership_loss"] > 0 and wave["opp_policy_loss"] > 0
+    assert 0 < wave["fresh_value_loss"] < float("inf")
     assert state["replay_seen"] == wave["positions"] and state["ema_weights"]
 
 
@@ -158,11 +159,11 @@ def test_pool_replay_matches_synchronous_collector_with_all_signals(backend):
     search = SearchConfig(8, depth=3, c_scale=0.2, determinization_pool=8)
     model = DeterministicNetwork()
     sync_pool = NativeGames(backend, 2, physics=True, color_entities=True, record_owners=True)
-    sync, _ = _collect(sync_pool, model, args, search, Random(582), signals=signals)
+    sync, sync_report = _collect(sync_pool, model, args, search, Random(582), signals=signals)
     runtime = LeafEvaluator(NeuralAgent(model), 8)
     blobs = {}
     specs = _game_specs(args, Random(582))
-    hidden = searched = forced_win = 0
+    hidden = searched = forced_win = rounds = 0
     with ReplayRing(97, window_scale=signals.replay_window_scale, seen=100) as ring:
         report = self_play_pool(backend, runtime, specs, args, search, ring, signals=signals,
                                 on_game=lambda index, _positions, blob: blobs.update({index: blob}))
@@ -190,6 +191,8 @@ def test_pool_replay_matches_synchronous_collector_with_all_signals(backend):
             elif actual["masks"][row].sum() > 1:
                 forced_win += 1
             world.step(int(action))
+        rounds += world.turn // 2
+    assert report["mean_rounds"] == sync_report["mean_rounds"] == rounds / len(specs)
     assert hidden and searched and forced_win
 
 

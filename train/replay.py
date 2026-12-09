@@ -89,6 +89,19 @@ class ReplayRing:
             columns["tokens"] = self.expansion(columns["tokens"])
         return Batch(**columns), tensor("policy"), tensor("policy_mask")
 
+    def recent_value_batch(self, positions: int, limit: int, device: torch.device):
+        """Take evenly spaced rows from the retained part of the latest wave."""
+        with self._lock:
+            available = min(self.size, positions)
+            if available == 0:
+                return None
+            count = min(available, limit)
+            offsets = (2 * np.arange(count) + 1) * available // (2 * count)
+            indices = (self.cursor - available + offsets) % self.capacity
+            rows = self._rows[indices]
+        return tuple(torch.from_numpy(rows[name].copy()).to(device)
+                     for name in ("tokens", "masks", "outcomes"))
+
 
 class ReplayCredit:
     """Budget replay in sampled positions, including fractional carry across waves."""

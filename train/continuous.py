@@ -117,6 +117,7 @@ def self_play_pool(backend, evaluator, specs, args, search, replay=None, *, on_g
                 counters["truncated_games"] += 1
                 continue
             counters["games"] += 1
+            counters["rounds"] += min(_HEADER.unpack_from(blob)[1:3])
             if replay is not None:
                 columns = replay_columns(blob, model.config.entity_rows, signals=signals)
                 if len(columns["actions"]) != positions:
@@ -170,6 +171,7 @@ def self_play_pool(backend, evaluator, specs, args, search, replay=None, *, on_g
     games, positions, sims = (counters[key] for key in ("games", "positions", "simulations"))
     return {
         "games": games, "truncated_games": counters["truncated_games"], "positions": positions, "seconds": seconds,
+        "mean_rounds": counters["rounds"] / games if games else None,
         "games_per_second": games / seconds, "games_per_minute": games * 60 / seconds,
         "positions_per_second": positions / seconds, "simulations_per_second": sims / seconds, "simulations": sims,
         "deep_fraction": counters["deep"] / max(1, positions),
