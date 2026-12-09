@@ -1,6 +1,6 @@
 # Phase 1 Benchmark
 
-终版在 400 局内部换座赛中对 Greedy 得分率为 **99.0%**，对上一代模型为 **85.75%**。Splendor-Ref 与 Arkenstone 的桥接通过 10 局逐回合同步验证。两款外部对手在各自的原生规则下均出现可复现的门禁反例，外部正式赛为 **0 局**。
+内部 400 局和 Splendor-Ref 同步验收保留。修正后完成 **600 局同模拟预算外部对战**，涵盖 AlphaZero 客场和 SplendoRust 标准双人规则的两档对照。
 
 ## 内部换座赛
 
@@ -28,18 +28,42 @@ Greedy 与 Random 在种子 `40090…40094` 交换座次完成 **10 局、578 �
 
 冻结模型随后在裁判上以 64 sims、K=4 对 Greedy 做了 1 对模型通路检查，比分为 15:6、16:8。这两局用 CUDA FP32 串行推理，用于核验模型接线。正式内部统计仍为上表的 400 局。
 
-## 外部对手门禁
+## 外部换座赛
 
-| 对手与版本 | 权重与上游设置 | 门禁结果 |
-| --- | --- | --- |
-| [paytonjjones/splendorust @ 1828507](https://github.com/paytonjjones/splendorust/tree/1828507b8d2f0e02bc03d102b9c6d29a54fa8d57) | Entity Transformer `entity-onehot-generation-one-puct6400`，上游为 PUCT 6400。公开 Rust/WASM 权重 SHA-256 为 `57f6e227f8ac0382b7fa67dba6b58ec6663d1f635c7b9f583937867cd6692deb`。 | 原生规则可在拿宝石后领取此前已满足条件的贵族。测试从空桌合法走到种子 3、第 56 回合，P2 拿白／蓝／绿后由 9 分升至 12 分。Splendor-Ref 仅在 BUY 调用贵族结算，双方后继状态分叉。CLI 的 `strong` 是 `StrongHeuristicAgent`，直接使用会换掉指定神经对手。 |
-| [cestpasphoto/alpha-zero-general @ c027a37](https://github.com/cestpasphoto/alpha-zero-general/tree/c027a37f33a69d78c84c956e78b1bd962294b288) | `splendor/pretrained_2players.pt`，SHA-256 为 `15e2b28ecdfd3757b9cdc39d79d1fecf5060c227186cda7fa092ca556e78e048`。在加载推理前做规则检查，实际评测模拟数和推理后端均无。 | 实测原生开局掩码允许只拿一颗白宝石，Splendor-Ref 在同样五色各 4 颗的银行状态拒绝此命令。满手时，前者把还宝石做成单独回合，后者要求将退还与拿取合并；只过滤根节点掩码无法同步这两种回合推进。 |
+按 [#40 最新修复指令](https://github.com/CreoEnMi-p/Arkenstone/issues/40#issuecomment-7551958107)，共三档正式外部赛。每档 100 个独立初盘、换座共 200 局。我方均使用冻结终版 `wave-0050.pt`、世界池 K=4 和 PyTorch CUDA BF16。SplendoRust 两档共用同一组初盘。
 
-两项规则反例均触发 #40 的止损条件。外部胜负、延迟与置信区间留空。历史私有 Splendor-Zero 仅用于已有 V1 回归，附加 L2 排位未纳入本轮。
+| 场次 | 胜–负–和–死锁 | 胜率 | 得分率 | 95% 配对区间 | 平均净胜分 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AlphaZero 客场，双方 256 sims | 144–53–3–0 | 72.00% | 72.75% | 66.50%–78.50% | +2.265 |
+| SplendoRust Tier A，双方 64 sims | 127–69–4–0 | 63.50% | 64.50% | 58.00%–70.75% | +1.165 |
+| SplendoRust Tier B，双方 256 sims | 122–76–2–0 | 61.00% | 61.50% | 54.50%–68.25% | +0.715 |
+
+| 场次 | 我方回合均值（最小／中位／最大） | 对手回合均值（最小／中位／最大） | 我方平均秒／回合 | 对手平均秒／回合 |
+| --- | ---: | ---: | ---: | ---: |
+| AlphaZero 客场，双方 256 sims | 27.68（23／28／62） | 27.68（23／28／62） | 11.009 | 0.256 |
+| SplendoRust Tier A，双方 64 sims | 27.89（24／28／34） | 27.89（24／28／34） | 0.198 | 1.356 |
+| SplendoRust Tier B，双方 256 sims | 27.79（22／28／33） | 27.79（22／28／33） | 0.293 | 1.434 |
+
+胜率、得分率和配对区间沿用内部赛的计算口径。时间按角色累计到每个完整回合，Arkenstone 计同批搜索请求的响应时间，外部对手计其工作进程的决策时间。
+
+### AlphaZero 原生规则客场
+
+- 对手为 [cestpasphoto/alpha-zero-general @ c027a37](https://github.com/cestpasphoto/alpha-zero-general/tree/c027a37f33a69d78c84c956e78b1bd962294b288) 的 `splendor/pretrained_2players.pt`。每次搜索 256 sims，使用 3 个 chance universes、`cpuct=0.8` 和评测温度 0。8 个 ONNX Runtime CPU 常驻进程保留每局跨回合 MCTS 树。ONNX 模型在原生开局与原 PyTorch 模型对照通过。
+- 原生 `SplendorGame` 分配初盘、推进和裁定胜负。我方在手牌至多 9 颗且存在其他合法动作时将 RETURN 移出搜索。满手或只有 RETURN 合法时，使用弃宝石头原始 logits，组合取各颜色均值。正式赛使用对方 `getValidMoves` 全程核验落子。
+- 20 局冒烟为 13 胜 7 负，得分率 65.0%。我方 544 回合中 RETURN 0 次。正式赛核验 11,074 个回合，我方 RETURN 7 次（0.13%），低于手牌上限的 RETURN 为 0 次。 [20 局冒烟回报](https://github.com/CreoEnMi-p/Arkenstone/issues/40#issuecomment-7552304085)
+- 早期 64 对 800 档因 RETURN 先验被抬升而撤销。
+
+### SplendoRust 标准双人规则
+
+- 对手为 [paytonjjones/splendorust @ 1828507](https://github.com/paytonjjones/splendorust/tree/1828507b8d2f0e02bc03d102b9c6d29a54fa8d57) 的真实冠军模型 `entity-onehot-generation-one-puct6400`。两档使用同一个公开 CUDA FP32 checkpoint，SHA-256 为 `ef8a4521cd6c03c7075f15efee23f4cde6ec94d1b5398765cf0c24a09ad745cb`。双方分别采用 64 和 256 sims。对手用 PUCT、深度 64 和 3 个确定化世界。
+- 由 SplendoRust 的 `GameState` 裁判，Arkenstone 从相同洗牌状态独立重放。先过 6 局和 483 个决策的同步门禁。正式 Tier A 核验 16,303 个决策，Tier B 核验 16,144 个决策。两档均核对双视角、库存、市场、牌堆数量、贵族、得分、合法主动作及复合支付和退宝石。
+- Tier A 使用 PyTorch CUDA FP32 eager，Tier B 使用同权重的固定批次 CUDA Graph，启动时以实际输入通过 eager 输出对照。平均单回合耗时对应各档的实测运行配置。
+
+原版 Splendor-Ref 的 10 局同步验证仍适用于其规则。开局单颗拿取与非购买回合贵族结算的历史反例保留在汇总 JSON。
 
 ## 复现
 
-交付分支通过 `cargo test --locked --manifest-path rust/Cargo.toml` 的 9 项测试和 `pytest` 的 200 项测试。Python 全量运行包含 Splendor-Ref、历史 V1、ONNX 和 CUDA 编译路径。
+交付分支通过 `cargo test --locked --manifest-path rust/Cargo.toml` 的 9 项测试和 `pytest` 的 204 项测试。Python 全量运行包含 Splendor-Ref、历史 V1、ONNX 和 CUDA 编译路径。
 
 汇总见 [phase1-benchmark.json](phase1-benchmark.json)。逐局种子、座次、比分和回合数由下列命令写到本地 `results/phase1/internal.json`。命令从 Arkenstone 根目录运行，内部赛使用已安装当前项目 Rust 扩展的 CUDA Python 环境。
 
@@ -85,3 +109,48 @@ assert game.getValidMoves(board, 0)[30]
 ```
 
 在 Splendor-Ref checkout 中执行 `'TAKE white' | ./referee.exe 40090`，裁判返回「Must take 3 gems when taking different colors」。
+## 外部赛复现
+
+外部源码和权重放在独立目录。AlphaZero 的固定版为 `c027a37f33a69d78c84c956e78b1bd962294b288`，SplendoRust 的固定版为 `1828507b8d2f0e02bc03d102b9c6d29a54fa8d57`。以下命令在 Arkenstone 根目录运行，使用有 NumPy、Numba、ONNX、ONNX Runtime、PyTorch CUDA 和本项目 Rust 扩展的 Python 环境。先将本地路径替换为实际值。
+
+```powershell
+$common = @(
+  '--checkpoint', 'results/az-200k-v2-finetune/wave-0050.pt',
+  '--cards', 'local-data/cards.json', '--nobles', 'local-data/nobles.json',
+  '--amp', '--audit'
+)
+python -m eval.alpha_zero_arena @common --repo $alphaRepo --pairs 10 --batch-pairs 10 `
+  --simulations 256 --opponent-simulations 256 --seed 40122300 --output results/phase1/alpha-256-smoke.json
+python -m eval.alpha_zero_arena @common --repo $alphaRepo --pairs 100 --batch-pairs 20 `
+  --opponent-workers 8 --seed 40122301 --simulations 256 --opponent-simulations 256 `
+  --output results/phase1/alpha-256-final.json
+```
+
+SplendoRust 的桥接程序由独立 Cargo 包编译。将 [worker](../eval/splendorust_worker.rs) 复制为临时包的 `src/main.rs`，并复制固定版 SplendoRust 的 `Cargo.lock`。包使用 Rust 2024 edition 和以下依赖。用 `RUSTFLAGS="-C target-cpu=native"` 构建 release 版，本次 Windows 运行使用 Rust 1.100.1。权重原件和压缩 checkpoint 的位置见 [上游权重指南](https://github.com/paytonjjones/splendorust/blob/1828507b8d2f0e02bc03d102b9c6d29a54fa8d57/docs/CHAMPION.md)。
+
+```toml
+[package]
+name = "arkenstone-splendorust-worker"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+splendor-core = { path = "../splendorust/crates/splendor-core", features = ["benchmark-compat"] }
+splendor-agents = { path = "../splendorust/crates/splendor-agents" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rayon = "1"
+```
+
+```powershell
+$rustOpponent = @(
+  '--worker', $worker, '--weights', $rustWeights,
+  '--cuda-service', $rustRepo, '--torch-weights', $decompressedRuntimeCheckpoint
+)
+python -m eval.splendorust_arena @common @rustOpponent --pairs 3 --batch-pairs 3 `
+  --threads 12 --seed 40122100 --opponent-simulations 64 --output results/phase1/splendorust-cuda-gate.json
+python -m eval.splendorust_arena @common @rustOpponent --pairs 100 --batch-pairs 16 `
+  --threads 12 --seed 40122101 --simulations 64 --opponent-simulations 64 --output results/phase1/splendorust-final.json
+python -m eval.splendorust_arena @common @rustOpponent --pairs 100 --batch-pairs 16 --cuda-graph --service-delay-ms 0 `
+  --threads 16 --seed 40122101 --simulations 256 --opponent-simulations 256 --output results/phase1/splendorust-256-final.json
+```

@@ -3,7 +3,7 @@
   "instruction_url": "https://github.com/CreoEnMi-p/Arkenstone/issues/40#issuecomment-7549875733",
   "verification": {
     "cargo_passed": 9,
-    "pytest_passed": 200,
+    "pytest_passed": 204,
     "pytest_skipped": 0,
     "pytest_failed": 0
   },
@@ -209,23 +209,187 @@
       "rust_wasm_sha256": "57f6e227f8ac0382b7fa67dba6b58ec6663d1f635c7b9f583937867cd6692deb",
       "upstream_simulations": 6400,
       "cli_strong": "StrongHeuristicAgent",
-      "benchmark_status": "skipped_rule_gate",
-      "formal_games": 0,
-      "simulations": null,
-      "inference_backend": null,
-      "metrics": null,
-      "witness": {
-        "seed": 3,
-        "turn": 56,
-        "seat": 2,
-        "take": [
-          "white",
-          "blue",
-          "green"
-        ],
-        "score_before": 9,
-        "splendorust_score_after": 12,
-        "referee_awards_noble_on_take": false
+      "benchmark_status": "completed",
+      "formal_games": 400,
+      "splendor_ref_gate": {
+        "status": "retained_historical_difference",
+        "witness": {
+          "seed": 3,
+          "turn": 56,
+          "seat": 2,
+          "take": [
+            "white",
+            "blue",
+            "green"
+          ],
+          "score_before": 9,
+          "splendorust_score_after": 12,
+          "referee_awards_noble_on_take": false
+        }
+      },
+      "native_gate": {
+        "games": 6,
+        "seed": 40122100,
+        "illegal_moves": 0,
+        "audited_decisions": 483
+      },
+      "probe_6400": {
+        "seed": 40122109,
+        "decisions": 6,
+        "formal_games": 0,
+        "simulations_completed": 38400,
+        "inferences": 38406,
+        "wall_seconds": 313.3719978000008,
+        "policy_seconds_sum": 935.6237148000001
+      },
+      "tiers": {
+        "A": {
+          "formal_games": 200,
+          "metrics": {
+            "seed": 40122101,
+            "audit": true,
+            "device": "cuda",
+            "amp": true,
+            "simulations": 64,
+            "determinization_pool": 4,
+            "opponent_simulations": 64,
+            "weights_sha256": "57f6e227f8ac0382b7fa67dba6b58ec6663d1f635c7b9f583937867cd6692deb",
+            "checkpoint_sha256": "4dd2c09caf4bb61895e16afa8882b847c5ad2e775722229b754c2c754ac06b83",
+            "turn_limit": 124,
+            "batch_pairs": 16,
+            "threads": 12,
+            "opponent_backend": "SplendoRust public tensor service, PyTorch CUDA FP32",
+            "opponent_search": {
+              "algorithm": "PUCT",
+              "depth": 64,
+              "world_pool": 3,
+              "chance_universes": 3,
+              "cpuct": 0.4,
+              "dynamic_fpu": true,
+              "fpu_reduction": 0.02965
+            },
+            "opponent_torch_weights_sha256": "ef8a4521cd6c03c7075f15efee23f4cde6ec94d1b5398765cf0c24a09ad745cb",
+            "audited_decisions": 16303,
+            "pairs": 100,
+            "wins": 127,
+            "losses": 69,
+            "draws": 4,
+            "deadlocks": 0,
+            "win_rate": 0.635,
+            "score_rate": 0.645,
+            "score_rate_paired_ci95": [
+              0.58,
+              0.7075
+            ],
+            "bootstrap_seed": 4009,
+            "mean_player_turns": {
+              "contender": 27.895,
+              "opponent": 27.895
+            },
+            "player_turns": {
+              "contender": {
+                "min": 24,
+                "median": 28.0,
+                "max": 34
+              },
+              "opponent": {
+                "min": 24,
+                "median": 28.0,
+                "max": 34
+              }
+            },
+            "mean_score_diff": 1.165,
+            "s_per_turn": {
+              "contender": 0.1982907008062503,
+              "opponent": 1.3558780179960568
+            },
+            "mean_s_per_turn": {
+              "contender": 0.1982907008062503,
+              "opponent": 1.3558780179960568
+            }
+          },
+          "game_records": "results/phase1/splendorust-final.json",
+          "records_sha256": "b64bafe4f4bec6376695eaa61b92b0039551fa12ec1f3ffa9b23325ad8a3cd69",
+          "end_reasons": {
+            "score": 200
+          },
+          "opponent_inferences_total": 341423,
+          "opponent_simulations_total": 355968
+        },
+        "B": {
+          "formal_games": 200,
+          "metrics": {
+            "seed": 40122101,
+            "audit": true,
+            "device": "cuda",
+            "amp": true,
+            "simulations": 256,
+            "determinization_pool": 4,
+            "opponent_simulations": 256,
+            "weights_sha256": "57f6e227f8ac0382b7fa67dba6b58ec6663d1f635c7b9f583937867cd6692deb",
+            "checkpoint_sha256": "4dd2c09caf4bb61895e16afa8882b847c5ad2e775722229b754c2c754ac06b83",
+            "turn_limit": 124,
+            "batch_pairs": 16,
+            "threads": 16,
+            "opponent_backend": "SplendoRust public tensor service, PyTorch CUDA FP32 CUDA Graph",
+            "opponent_search": {
+              "algorithm": "PUCT",
+              "depth": 64,
+              "world_pool": 3,
+              "cpuct": 0.4,
+              "dynamic_fpu": true,
+              "fpu_reduction": 0.02965
+            },
+            "opponent_torch_weights_sha256": "ef8a4521cd6c03c7075f15efee23f4cde6ec94d1b5398765cf0c24a09ad745cb",
+            "service_batch": 16,
+            "service_delay_ms": 0.0,
+            "audited_decisions": 16144,
+            "pairs": 100,
+            "wins": 122,
+            "losses": 76,
+            "draws": 2,
+            "deadlocks": 0,
+            "win_rate": 0.61,
+            "score_rate": 0.615,
+            "score_rate_paired_ci95": [
+              0.545,
+              0.6825
+            ],
+            "bootstrap_seed": 4009,
+            "mean_player_turns": {
+              "contender": 27.785,
+              "opponent": 27.785
+            },
+            "player_turns": {
+              "contender": {
+                "min": 22,
+                "median": 28.0,
+                "max": 33
+              },
+              "opponent": {
+                "min": 22,
+                "median": 28.0,
+                "max": 33
+              }
+            },
+            "mean_score_diff": 0.715,
+            "s_per_turn": {
+              "contender": 0.29313867549075906,
+              "opponent": 1.433744723501889
+            },
+            "mean_s_per_turn": {
+              "contender": 0.29313867549075906,
+              "opponent": 1.433744723501889
+            }
+          },
+          "game_records": "results/phase1/splendorust-256-final.json",
+          "records_sha256": "2cbea69af617159b02d4c8614d6633a8927b8fda69424524226ad342eb26c42c",
+          "end_reasons": {
+            "score": 200
+          },
+          "opponent_inferences_total": 1316661,
+          "opponent_simulations_total": 1421312
+        }
       }
     },
     "alpha-zero-general": {
@@ -233,26 +397,130 @@
       "commit": "c027a37f33a69d78c84c956e78b1bd962294b288",
       "weight": "splendor/pretrained_2players.pt",
       "weight_sha256": "15e2b28ecdfd3757b9cdc39d79d1fecf5060c227186cda7fa092ca556e78e048",
-      "benchmark_status": "skipped_rule_gate",
-      "formal_games": 0,
-      "simulations": null,
-      "inference_backend": null,
-      "metrics": null,
-      "witness": {
-        "referee_seed": 40090,
-        "bank": [
-          4,
-          4,
-          4,
-          4,
-          4,
-          5
+      "benchmark_status": "completed",
+      "formal_games": 200,
+      "simulations": 256,
+      "inference_backend": "ONNX Runtime CPUExecutionProvider",
+      "metrics": {
+        "rules": "alpha-zero-general native two-player",
+        "seed": 40122301,
+        "device": "cuda",
+        "amp": true,
+        "audit": true,
+        "simulations": 256,
+        "determinization_pool": 4,
+        "opponent_simulations": 256,
+        "opponent_backend": "ONNX Runtime CPUExecutionProvider",
+        "opponent_temperature": 0,
+        "opponent_universes": 3,
+        "opponent_workers": 8,
+        "batch_pairs": 20,
+        "opponent_reuses_tree_across_turns": true,
+        "return_hand_threshold": 10,
+        "weights_sha256": "15e2b28ecdfd3757b9cdc39d79d1fecf5060c227186cda7fa092ca556e78e048",
+        "checkpoint_sha256": "4dd2c09caf4bb61895e16afa8882b847c5ad2e775722229b754c2c754ac06b83",
+        "audited_turns": 11074,
+        "pairs": 100,
+        "wins": 144,
+        "losses": 53,
+        "draws": 3,
+        "deadlocks": 0,
+        "win_rate": 0.72,
+        "score_rate": 0.7275,
+        "score_rate_paired_ci95": [
+          0.665,
+          0.785
         ],
-        "move": "TAKE white",
-        "alpha_zero_general_action": 30,
-        "alpha_zero_general_legal": true,
-        "referee_legal": false
+        "bootstrap_seed": 4009,
+        "mean_player_turns": {
+          "contender": 27.685,
+          "opponent": 27.685
+        },
+        "player_turns": {
+          "contender": {
+            "min": 23,
+            "median": 28.0,
+            "max": 62
+          },
+          "opponent": {
+            "min": 23,
+            "median": 28.0,
+            "max": 62
+          }
+        },
+        "mean_score_diff": 2.265,
+        "s_per_turn": {
+          "contender": 11.008961973505793,
+          "opponent": 0.25574705598696945
+        },
+        "mean_s_per_turn": {
+          "contender": 11.008961973505793,
+          "opponent": 0.25574705598696945
+        }
+      },
+      "splendor_ref_gate": {
+        "status": "retained_historical_difference",
+        "witness": {
+          "referee_seed": 40090,
+          "bank": [
+            4,
+            4,
+            4,
+            4,
+            4,
+            5
+          ],
+          "move": "TAKE white",
+          "alpha_zero_general_action": 30,
+          "alpha_zero_general_legal": true,
+          "referee_legal": false
+        }
+      },
+      "game_records": "results/phase1/alpha-256-final.json",
+      "records_sha256": "78100bff8878a75bba118e4e45e198ca29dc370e159e5e2051730adf26324c57",
+      "end_reasons": {
+        "score": 199,
+        "native_turn_limit": 1
+      },
+      "contender_returns": {
+        "turns": 5537,
+        "returns": 7,
+        "below_limit": 0,
+        "rate": 0.0012642225031605564
+      },
+      "return_policy": {
+        "threshold": 10,
+        "below_threshold_with_other_legal_actions": "excluded",
+        "otherwise": "original discard logits",
+        "logit_alignment": false
+      },
+      "smoke": {
+        "games": 20,
+        "seed": 40122300,
+        "wins": 13,
+        "losses": 7,
+        "score_rate": 0.65,
+        "score_rate_paired_ci95": [
+          0.45,
+          0.85
+        ],
+        "audited_turns": 1088,
+        "contender_returns": {
+          "turns": 544,
+          "returns": 0,
+          "below_limit": 0,
+          "rate": 0.0
+        },
+        "issue_comment": "https://github.com/CreoEnMi-p/Arkenstone/issues/40#issuecomment-7552304085"
+      },
+      "invalidated_fixture": {
+        "simulations": [
+          64,
+          800
+        ],
+        "reason": "RETURN priors were artificially scaled upward"
       }
     }
-  }
+  },
+  "external_instruction_url": "https://github.com/CreoEnMi-p/Arkenstone/issues/40#issuecomment-7551958107"
 }
