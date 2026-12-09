@@ -2,6 +2,7 @@
 
 from fractions import Fraction
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 import torch
@@ -11,7 +12,7 @@ from .data import Batch
 
 class ReplayRing:
     def __init__(self, capacity: int, mmap_path: Path | None = None, *,
-                 window_scale: float = 0.0, seen: int = 0) -> None:
+                 window_scale: float = 0.0, seen: int = 0, expansion=None) -> None:
         if capacity < 1:
             raise ValueError("replay capacity must be positive")
         self.capacity = capacity
@@ -20,6 +21,8 @@ class ReplayRing:
         self.cursor = 0
         self.seen = seen
         self.window_scale = window_scale
+        self.expansion = expansion
+        self._lock = Lock()
         self._rows: np.ndarray | None = None
 
     @property
@@ -43,6 +46,10 @@ class ReplayRing:
         self.append_columns(columns)
 
     def append_columns(self, columns) -> None:
+        with self._lock:
+            self._append_columns(columns)
+
+    def _append_columns(self, columns) -> None:
         total = len(columns["actions"])
         if not total:
             return
@@ -64,12 +71,13 @@ class ReplayRing:
         self.seen += total
 
     def sample(self, count: int, device: torch.device) -> tuple[Batch, torch.Tensor, torch.Tensor]:
-        if self._rows is None:
-            raise ValueError("cannot sample an empty replay")
-        indices = torch.randint(self.window, (count,)).numpy()
-        if self.window_scale:
-            indices = (self.cursor - self.window + indices) % self.capacity
-        rows = self._rows[indices]
+        with self._lock:
+            if self._rows is None:
+                raise ValueError("cannot sample an empty replay")
+            indices = torch.randint(self.window, (count,)).numpy()
+            if self.window_scale:
+                indices = (self.cursor - self.window + indices) % self.capacity
+            rows = self._rows[indices]
 
         def tensor(name: str) -> torch.Tensor:
             # NumPy can mark a one-row structured view contiguous despite an
@@ -77,6 +85,8 @@ class ReplayRing:
             return torch.from_numpy(rows[name].copy()).to(device)
 
         columns = {name: tensor(name) for name in rows.dtype.names if name not in ("policy", "policy_mask")}
+        if self.expansion is not None:
+            columns["tokens"] = self.expansion(columns["tokens"])
         return Batch(**columns), tensor("policy"), tensor("policy_mask")
 
 

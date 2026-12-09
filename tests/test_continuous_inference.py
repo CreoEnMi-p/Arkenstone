@@ -14,9 +14,10 @@ from agents import GreedyAgent
 from agents.neural import NeuralAgent
 from engine import ACTION_COUNT, Action, Catalog, WorldState
 from engine.native import NativeBackend, load_native
-from nn.encoding import OPP_RESERVE_START
+from nn.compact import COMPACT_BYTES, CompactExpansion
+from nn.encoding import OPP_RESERVE_START, encode_observation
 from nn.models import HORIZONS, ModelConfig, Prediction, build_model
-from nn.native_inference import LeafEvaluator
+from nn.native_inference import LeafEvaluator, PipelineEvaluator
 from search.gumbel import SearchConfig
 from search.gumbel_native import native_config
 from train.continuous import replay_columns, self_play_pool
@@ -45,18 +46,21 @@ def backend(catalog):
     return NativeBackend(native, catalog)
 
 
-def _play(backend, seeds, slots, capacity, limit, **replay_fields):
+def _play(backend, seeds, slots, capacity, limit, *, compact=False, **replay_fields):
     settings = (slots, 4, native_config(SearchConfig(8, depth=2)), 0.25, 3, limit, False, True, True)
-    pool = backend.module.SelfPlayPool(backend._catalog, seeds, settings, **replay_fields)
-    tokens = np.empty((capacity, 31, 42), dtype=np.float32)
+    pool = backend.module.SelfPlayPool(backend._catalog, seeds, settings, compact=compact, **replay_fields)
+    tokens = (np.empty((capacity, COMPACT_BYTES), dtype=np.uint8) if compact else
+              np.empty((capacity, 31, 42), dtype=np.float32))
+    prepare = pool.next_compact_into if compact else pool.next_into
+    submit = pool.submit_compact if compact else pool.submit
     masks = np.empty((capacity, ACTION_COUNT), dtype=np.bool_)
     results = {}
     while not pool.done():
-        count = pool.next_into(tokens, masks)
+        count = prepare(tokens, masks)
         if count:
             form = np.ascontiguousarray(np.where(masks[:count], np.arange(ACTION_COUNT, dtype=np.float32) * -0.04,
                                                  -np.inf))
-            pool.submit(tokens, form, np.zeros(count, dtype=np.float32))
+            submit(tokens, form, np.zeros(count, dtype=np.float32))
         for row in pool.take_completed():
             assert row[0] not in results
             results[row[0]] = row[1:]
@@ -233,7 +237,8 @@ def test_compiled_leaf_inference_uses_current_wdl_expectation(backend, cuda_comp
     assert runtime.inference_rows == 16 and runtime.valid_rows == 10
 
 
-def test_compiled_pool_trains_resumes_and_exports_ema(backend, cuda_compile, tmp_path):
+@pytest.mark.parametrize("pipeline", [False, True])
+def test_compiled_pool_trains_resumes_and_exports_ema(backend, cuda_compile, tmp_path, pipeline):
     pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
     from nn.checkpoints import load_checkpoint
@@ -248,6 +253,8 @@ def test_compiled_pool_trains_resumes_and_exports_ema(backend, cuda_compile, tmp
         "--eval-every", "2", "--eval-simulations", "16", "--no-final-eval", "--output-dir", str(tmp_path),
         "--replay-mmap", str(tmp_path / "replay"), "--rust-threads", str(backend.module.rust_threads()),
     ]
+    if pipeline:
+        common.append("--pipeline")
     main([*common, "--preset", "compact", "--training-signals", "--opp-policy-weight", "0.1",
           "--search-value-weight", "0.1", "--fast-policy-weight", "0.1", "--waves", "2"])
     model, metadata = load_checkpoint(last, load_training_state=True)
@@ -303,6 +310,104 @@ def _boards(catalog, count):
             yield obs, mask
             count -= 1
             world.step(GreedyAgent().select_action(obs, mask) if rng.random() < 0.65 else rng.choice(tuple(mask.actions())))
+
+
+def test_compact_asp2_preserves_observations_and_labels(backend, cuda_compile):
+    device = torch.device("cuda")
+    decode = CompactExpansion(backend.catalog, physics=True, color=True, device=device)
+    seeds = [(i, 2**45 + i, 2**63 + i) for i in range(5)]
+    fields = dict(record_ownership=True, record_search_values=True, record_fast_policy=True)
+    signals = Signals(ownership_weight=1, opp_policy_weight=1, search_value_weight=1)
+    dense = _play(backend, seeds, slots=1, capacity=6, limit=1024, **fields)
+    compact = _play(backend, seeds, slots=3, capacity=2, limit=1024, compact=True, **fields)
+    max_error = 0
+    for index, result in compact.items():
+        assert result[:-1] == dense[index][:-1]
+        assert result[-1][:4] == b"ASP2"
+        expected = replay_columns(dense[index][-1], 31, signals=signals)
+        actual = replay_columns(result[-1], 31, signals=signals)
+        assert actual["tokens"].dtype == np.uint8 and actual["tokens"].shape[1] == COMPACT_BYTES
+        restored = decode(torch.from_numpy(actual["tokens"].copy()).to(device)).cpu().numpy()
+        max_error = max(max_error, np.abs(restored - expected["tokens"]).max())
+        for name in expected.keys() - {"tokens"}:
+            np.testing.assert_array_equal(actual[name], expected[name], err_msg=name)
+        with ReplayRing(7, expansion=decode) as replay:
+            replay.append_columns(actual)
+            batch, _, _ = replay.sample(11, device)
+            assert replay.size == 7 and batch.tokens.shape == (11, 31, 42)
+    assert max_error < 1e-6
+
+
+@torch.inference_mode()
+def _check_compact_positions(backend, agent, boards):
+    packed = [(backend.pack(obs), mask.bits) for obs, mask in boards]
+    config = agent.model.config
+    physics, color = config.physics_enabled, config.color_entities
+    evaluator = PipelineEvaluator(
+        agent, 128, expansion=CompactExpansion(backend.catalog, physics=physics, color=color, device=agent.device),
+        compile_model=True,
+    )
+    decode = torch.compile(evaluator.expansion, dynamic=False, fullgraph=True)
+    max_diff = 0.
+    matches = 0
+    for start in range(0, len(boards), 128):
+        subset = boards[start:start + 128]
+        count = len(subset)
+        lane = evaluator.lanes[(start // 128) % 2]
+        backend.module.encode_compact_batch_into(packed[start:start + count], physics, color,
+                                                 lane.token_view[:count], lane.mask_view[:count])
+        observations, masks = zip(*subset, strict=True)
+        x, m = backend.encode([pos for pos, _ in packed[start:start + count]], masks, physics, color_entities=color)
+        py_x, py_m = zip(*(encode_observation(obs, mask, use_domain_physics=physics, color_entities=color)
+                           for obs, mask in zip(observations, masks, strict=True)), strict=True)
+        lane.tokens[count:].copy_(lane.tokens[:1].expand(128 - count, -1))
+        actual = decode(lane.tokens.to(agent.device))[:count].cpu().numpy()
+        max_diff = max(max_diff, np.max(np.abs(x - actual)), np.max(np.abs(torch.stack(py_x).numpy() - actual)))
+        assert np.array_equal(m, lane.mask_view[:count])
+        assert np.array_equal(torch.stack(py_m).numpy(), m)
+        # Run both inputs through the same model/batch precision. This check
+        # isolates representation from differences between eager and compiled GEMMs.
+        padded = np.concatenate((x, np.repeat(x[:1], 128 - count, axis=0)))
+        expanded_padded = np.concatenate((actual, np.repeat(actual[:1], 128 - count, axis=0)))
+        lane.masks[count:].copy_(lane.masks[:1].expand(128 - count, -1))
+        legacy = agent.predict_batch(torch.from_numpy(padded), lane.masks).logits[:count]
+        expanded = agent.predict_batch(torch.from_numpy(expanded_padded), lane.masks).logits[:count]
+        matches += (legacy.argmax(1) == expanded.argmax(1)).sum().item()
+        evaluator.launch(lane, count)
+        logits, values = evaluator.result(lane, None)
+        assert np.isneginf(logits[~m]).all() and np.isfinite(values).all()
+    return max_diff, matches
+
+
+def test_compact_gpu_matches_1000_reachable_positions(backend, cuda_compile):
+    standard = Path("local-data")
+    catalog = backend.catalog
+    if (standard / "cards.json").is_file() and (standard / "nobles.json").is_file():
+        catalog = Catalog.load(standard / "cards.json", standard / "nobles.json")
+        catalog.validate_standard_counts()
+        backend = NativeBackend(backend.module, catalog)
+    torch.manual_seed(585)
+    agent = NeuralAgent(build_model(ModelConfig("color_attention", d_model=32, n_layers=2)).cuda(), amp=False)
+    error, matches = _check_compact_positions(backend, agent, list(_boards(catalog, 1000)))
+    print(f"compact GPU: max_abs_diff={error:.9g}, legal argmax={matches}/1000")
+    assert error < 1e-6
+    assert matches == 1000
+
+
+def test_compact_wire_cannot_see_an_opponents_hidden_reserve(backend):
+    original = WorldState.new(backend.catalog, seed=42)
+    original.step(Action.RESERVE_DECK)
+    changed = original.clone()
+    hidden = changed.players[0].reserves[0]
+    changed.players[0].reserves[0] = replace(hidden, card=changed.decks[0][0])
+    changed.decks[0][0] = hidden.card
+    packed = [(backend.pack(world.get_observation(world.active_player)), world.legal_mask().bits)
+              for world in (original, changed)]
+    tokens = np.empty((2, COMPACT_BYTES), np.uint8)
+    masks = np.empty((2, ACTION_COUNT), np.bool_)
+    backend.module.encode_compact_batch_into(packed, True, True, tokens, masks)
+    np.testing.assert_array_equal(tokens[0], tokens[1])
+    np.testing.assert_array_equal(masks[0], masks[1])
 
 
 def test_unpadding_matches_dense_on_1000_reachable_positions(catalog):

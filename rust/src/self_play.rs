@@ -40,10 +40,17 @@ struct Settings {
     record_ownership: bool,
     record_search_values: bool,
     record_fast_policy: bool,
+    compact: bool,
 }
 
 const OWNERSHIP_FIELD: u8 = 1;
 const SEARCH_VALUE_FIELD: u8 = 2;
+const COMPACT_FIELD: u8 = 4;
+
+enum Encoded<'a> {
+    Dense(&'a [f32]),
+    Compact(&'a [u8]),
+}
 const IGNORE_OWNERSHIP: i8 = -100;
 
 fn root_priors(mask: Mask, logits: &[f32]) -> Result<[f64; ACTIONS], &'static str> {
@@ -124,6 +131,7 @@ struct Game {
     frames: Vec<Frame>,
     visible_entities: Vec<[Option<usize>; encoding::PLAYERS]>,
     tokens: Vec<f32>,
+    compact_tokens: Vec<u8>,
     deep: bool,
     search: Option<Root>,
     root: Option<(Observation, Mask)>,
@@ -151,6 +159,7 @@ impl Game {
             frames: Vec::new(),
             visible_entities: Vec::new(),
             tokens: Vec::new(),
+            compact_tokens: Vec::new(),
             deep: false,
             search: None,
             root: None,
@@ -164,8 +173,11 @@ impl Game {
         })
     }
 
-    fn record(&mut self, obs: &Observation, mask: Mask, tokens: &[f32], settings: Settings) {
-        self.tokens.extend_from_slice(tokens);
+    fn record(&mut self, obs: &Observation, mask: Mask, tokens: Encoded<'_>, settings: Settings) {
+        match tokens {
+            Encoded::Dense(tokens) => self.tokens.extend_from_slice(tokens),
+            Encoded::Compact(tokens) => self.compact_tokens.extend_from_slice(tokens),
+        }
         if settings.record_ownership {
             self.visible_entities
                 .push(encoding::visible_ownership_ids(obs));
@@ -246,8 +258,14 @@ impl Game {
             // signed score difference, winner bit mask and optional replay fields.
             let cells = settings.cells();
             let fields = (u8::from(settings.record_ownership) * OWNERSHIP_FIELD)
-                | (u8::from(settings.record_search_values) * SEARCH_VALUE_FIELD);
-            let row_bytes = cells * 4
+                | (u8::from(settings.record_search_values) * SEARCH_VALUE_FIELD)
+                | (u8::from(settings.compact) * COMPACT_FIELD);
+            let observation_bytes = if settings.compact {
+                encoding::COMPACT_BYTES
+            } else {
+                cells * 4
+            };
+            let row_bytes = observation_bytes
                 + ACTIONS * 5
                 + 8
                 + usize::from(settings.record_ownership) * encoding::PLAYERS
@@ -260,14 +278,15 @@ impl Game {
             wire.extend_from_slice(&(pos.players[0].score - pos.players[1].score).to_le_bytes());
             wire.push(winners.iter().map(|&seat| 1 << seat).sum());
             wire.push(fields);
-            for (row, (frame, tokens)) in self
-                .frames
-                .iter()
-                .zip(self.tokens.chunks_exact(cells))
-                .enumerate()
-            {
-                for &token in tokens {
-                    wire.extend_from_slice(&token.to_le_bytes());
+            for (row, frame) in self.frames.iter().enumerate() {
+                if settings.compact {
+                    wire.extend_from_slice(
+                        &self.compact_tokens[row * observation_bytes..][..observation_bytes],
+                    );
+                } else {
+                    for &token in &self.tokens[row * cells..][..cells] {
+                        wire.extend_from_slice(&token.to_le_bytes());
+                    }
                 }
                 wire.extend((0..ACTIONS).map(|action| u8::from(frame.mask & bit(action) != 0)));
                 for action in 0..ACTIONS {
@@ -348,18 +367,31 @@ impl Game {
                 None
             };
             if let Some(action) = tactic {
-                let mut tokens = [0.0; encoding::COLOR_ROWS * encoding::WIDTH];
                 let mut masks = [false; ACTIONS];
-                let tokens = &mut tokens[..settings.cells()];
-                encoding::encode(
-                    &obs,
-                    mask,
-                    settings.physics,
-                    settings.color,
-                    tokens,
-                    &mut masks,
-                );
-                self.record(&obs, mask, tokens, settings);
+                if settings.compact {
+                    let mut bytes = [0; encoding::COMPACT_BYTES];
+                    encoding::encode_compact(
+                        &obs,
+                        mask,
+                        settings.physics,
+                        settings.color,
+                        &mut bytes,
+                        &mut masks,
+                    );
+                    self.record(&obs, mask, Encoded::Compact(&bytes), settings);
+                } else {
+                    let mut tokens = [0.0; encoding::COLOR_ROWS * encoding::WIDTH];
+                    let tokens = &mut tokens[..settings.cells()];
+                    encoding::encode(
+                        &obs,
+                        mask,
+                        settings.physics,
+                        settings.color,
+                        tokens,
+                        &mut masks,
+                    );
+                    self.record(&obs, mask, Encoded::Dense(tokens), settings);
+                }
                 self.step(action, Vec::new(), f32::NAN, settings)?;
             } else {
                 self.root = Some((obs, mask));
@@ -371,7 +403,7 @@ impl Game {
     fn start_search(
         &mut self,
         settings: Settings,
-        tokens: &[f32],
+        tokens: Encoded<'_>,
         logits: &[f32],
         value: f32,
     ) -> Result<(), &'static str> {
@@ -464,12 +496,7 @@ impl SelfPlayPool {
         Ok(())
     }
 
-    fn prepare(
-        &mut self,
-        capacity: usize,
-        tokens: &mut [f32],
-        masks: &mut [bool],
-    ) -> Result<usize, &'static str> {
+    fn prepare(&mut self, capacity: usize) -> Result<(), &'static str> {
         if !self.pending.is_empty() {
             return Err("submit inference before advancing the self-play pool");
         }
@@ -509,8 +536,11 @@ impl SelfPlayPool {
                 break;
             }
         }
-        let rows: Vec<_> = self
-            .pending
+        Ok(())
+    }
+
+    fn requests(&self) -> Vec<crate::EncodingRow<'_>> {
+        self.pending
             .iter()
             .map(|row| {
                 let game = self.slots[row.slot].as_ref().unwrap();
@@ -522,22 +552,59 @@ impl SelfPlayPool {
                     (obs, *mask)
                 }
             })
-            .collect();
-        encode_into(
-            &rows,
-            self.settings.physics,
-            self.settings.color,
-            tokens,
-            masks,
-        );
-        Ok(self.pending.len())
+            .collect()
+    }
+
+    fn apply(
+        &mut self,
+        logits: &[f32],
+        values: &[f32],
+        tokens: Encoded<'_>,
+    ) -> Result<usize, &'static str> {
+        let settings = self.settings;
+        // Group by game so independent roots and backups run on Rayon while
+        // each game's partial leaf batch retains the original submission order.
+        let mut groups = vec![smallvec::SmallVec::<[(usize, bool); 1]>::new(); self.slots.len()];
+        let mut leaves = 0;
+        for (index, request) in self.pending.drain(..).enumerate() {
+            let leaf = request.leaf.is_some();
+            groups[request.slot].push((index, leaf));
+            leaves += usize::from(leaf);
+        }
+        pool().install(|| {
+            self.slots
+                .par_iter_mut()
+                .zip(groups.into_par_iter())
+                .try_for_each(|(game, requests)| {
+                    for (index, leaf) in requests {
+                        let game = game.as_mut().unwrap();
+                        let logits = &logits[index * ACTIONS..][..ACTIONS];
+                        if leaf {
+                            game.submit_leaf(logits, values[index])?;
+                        } else {
+                            let tokens = match tokens {
+                                Encoded::Dense(data) => Encoded::Dense(
+                                    &data[index * settings.cells()..][..settings.cells()],
+                                ),
+                                Encoded::Compact(data) => Encoded::Compact(
+                                    &data[index * encoding::COMPACT_BYTES..]
+                                        [..encoding::COMPACT_BYTES],
+                                ),
+                            };
+                            game.start_search(settings, tokens, logits, values[index])?;
+                        }
+                    }
+                    Ok(())
+                })
+        })?;
+        Ok(leaves)
     }
 }
 
 #[pymethods]
 impl SelfPlayPool {
     #[new]
-    #[pyo3(signature = (catalog, seeds, settings, *, record_ownership=false, record_search_values=false, record_fast_policy=false))]
+    #[pyo3(signature = (catalog, seeds, settings, *, record_ownership=false, record_search_values=false, record_fast_policy=false, compact=false))]
     fn new(
         catalog: &NativeCatalog,
         seeds: Vec<Seed>,
@@ -545,6 +612,7 @@ impl SelfPlayPool {
         record_ownership: bool,
         record_search_values: bool,
         record_fast_policy: bool,
+        compact: bool,
     ) -> PyResult<Self> {
         let (slots, fast, deep, deep_fraction, wave_samples, limit, endgame, physics, color) =
             settings;
@@ -556,6 +624,9 @@ impl SelfPlayPool {
             || seeds.is_empty()
         {
             return Err(invalid("invalid self-play pool settings"));
+        }
+        if compact {
+            encoding::validate_compact(&catalog.0).map_err(invalid)?;
         }
         let deep = Config::try_from(deep).map_err(invalid)?;
         Ok(Self {
@@ -580,6 +651,7 @@ impl SelfPlayPool {
                 record_ownership,
                 record_search_values,
                 record_fast_policy,
+                compact,
             },
         })
     }
@@ -590,6 +662,9 @@ impl SelfPlayPool {
         mut tokens: PyReadwriteArray3<'_, f32>,
         mut masks: PyReadwriteArray2<'_, bool>,
     ) -> PyResult<usize> {
+        if self.settings.compact {
+            return Err(invalid("compact pool requires next_compact_into"));
+        }
         let capacity = validate_buffers(&tokens, &masks, self.settings.color)?;
         let tokens = tokens
             .as_slice_mut()
@@ -597,8 +672,63 @@ impl SelfPlayPool {
         let masks = masks
             .as_slice_mut()
             .map_err(|_| invalid("masks must be contiguous"))?;
-        py.allow_threads(|| self.prepare(capacity, tokens, masks))
-            .map_err(invalid)
+        py.allow_threads(|| {
+            self.prepare(capacity)?;
+            encode_into(
+                &self.requests(),
+                self.settings.physics,
+                self.settings.color,
+                tokens,
+                masks,
+            );
+            Ok(self.pending.len())
+        })
+        .map_err(invalid)
+    }
+
+    fn next_compact_into(
+        &mut self,
+        py: Python<'_>,
+        mut tokens: PyReadwriteArray2<'_, u8>,
+        mut masks: PyReadwriteArray2<'_, bool>,
+    ) -> PyResult<usize> {
+        let (capacity, width) = tokens.as_array().dim();
+        if !self.settings.compact
+            || capacity == 0
+            || width != encoding::COMPACT_BYTES
+            || masks.as_array().dim() != (capacity, ACTIONS)
+        {
+            return Err(invalid("invalid compact encoding buffers"));
+        }
+        let tokens = tokens
+            .as_slice_mut()
+            .map_err(|_| invalid("tokens must be contiguous"))?;
+        let masks = masks
+            .as_slice_mut()
+            .map_err(|_| invalid("masks must be contiguous"))?;
+        py.allow_threads(|| {
+            self.prepare(capacity)?;
+            let settings = self.settings;
+            let rows = self.requests();
+            pool().install(|| {
+                tokens
+                    .par_chunks_mut(encoding::COMPACT_BYTES)
+                    .zip(masks.par_chunks_mut(ACTIONS))
+                    .zip(rows.into_par_iter())
+                    .for_each(|((out, legal), (obs, mask))| {
+                        encoding::encode_compact(
+                            obs,
+                            mask,
+                            settings.physics,
+                            settings.color,
+                            out,
+                            legal,
+                        );
+                    })
+            });
+            Ok(self.pending.len())
+        })
+        .map_err(invalid)
     }
 
     fn submit(
@@ -611,7 +741,8 @@ impl SelfPlayPool {
         let count = self.pending.len();
         let cells = self.settings.cells();
         let (rows, entities, width) = tokens.as_array().dim();
-        if count == 0
+        if self.settings.compact
+            || count == 0
             || rows < count
             || entities * width != cells
             || logits.as_array().dim() != (count, ACTIONS)
@@ -630,26 +761,41 @@ impl SelfPlayPool {
         let values = values
             .as_slice()
             .map_err(|_| invalid("values must be contiguous"))?;
-        py.allow_threads(|| -> Result<usize, &'static str> {
-            let mut leaves = 0;
-            for (index, row) in self.pending.drain(..).enumerate() {
-                let game = self.slots[row.slot].as_mut().unwrap();
-                let logits = &logits[index * ACTIONS..][..ACTIONS];
-                if row.leaf.is_some() {
-                    game.submit_leaf(logits, values[index])?;
-                    leaves += 1;
-                } else {
-                    game.start_search(
-                        self.settings,
-                        &tokens[index * cells..][..cells],
-                        logits,
-                        values[index],
-                    )?;
-                }
-            }
-            Ok(leaves)
-        })
-        .map_err(invalid)
+        py.allow_threads(|| self.apply(logits, values, Encoded::Dense(tokens)))
+            .map_err(invalid)
+    }
+
+    fn submit_compact(
+        &mut self,
+        py: Python<'_>,
+        tokens: PyReadonlyArray2<'_, u8>,
+        logits: PyReadonlyArray2<'_, f32>,
+        values: PyReadonlyArray1<'_, f32>,
+    ) -> PyResult<usize> {
+        let count = self.pending.len();
+        let (rows, width) = tokens.as_array().dim();
+        if !self.settings.compact
+            || count == 0
+            || rows < count
+            || width != encoding::COMPACT_BYTES
+            || logits.as_array().dim() != (count, ACTIONS)
+            || values.as_array().len() != count
+        {
+            return Err(invalid(
+                "inference output does not match compact self-play requests",
+            ));
+        }
+        let tokens = tokens
+            .as_slice()
+            .map_err(|_| invalid("tokens must be contiguous"))?;
+        let logits = logits
+            .as_slice()
+            .map_err(|_| invalid("logits must be contiguous"))?;
+        let values = values
+            .as_slice()
+            .map_err(|_| invalid("values must be contiguous"))?;
+        py.allow_threads(|| self.apply(logits, values, Encoded::Compact(tokens)))
+            .map_err(invalid)
     }
 
     fn done(&self) -> bool {
