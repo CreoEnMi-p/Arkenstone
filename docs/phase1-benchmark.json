@@ -1,0 +1,252 @@
+{
+  "issue": 40,
+  "instruction_url": "https://github.com/CreoEnMi-p/Arkenstone/issues/40#issuecomment-7549875733",
+  "internal": {
+    "game_records": "results/phase1/internal.json",
+    "rules": "Arkenstone standard, two players",
+    "seed": 40091209,
+    "parallel_games": 100,
+    "rust_threads": 12,
+    "device": "cuda",
+    "amp": true,
+    "compile": false,
+    "torch": "2.12.0+cu126",
+    "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU",
+    "checkpoints": {
+      "checkpoint": {
+        "file": "wave-0050.pt",
+        "sha256": "4dd2c09caf4bb61895e16afa8882b847c5ad2e775722229b754c2c754ac06b83"
+      },
+      "previous": {
+        "file": "wave-0100.pt",
+        "sha256": "46997178fec1f474681dd49187c4e15751133c604ba718a4ec5d4a3f71c0980d"
+      }
+    },
+    "catalog_sha256": {
+      "cards": "23cd7b9672cb63ab91b02e56076e1e0e01afe69880ecc1e47b09773cefb8e49c",
+      "nobles": "1f45d60e0da8dbdb53e27151b2e7897e49d229eabc21fe5fa72f88827cf1f558"
+    },
+    "contender_search": {
+      "simulations": 64,
+      "depth": null,
+      "candidates": null,
+      "value_weight": 1.0,
+      "gumbel_scale": 0.0,
+      "q_norm": "none",
+      "turn_depth": null,
+      "c_visit": 50.0,
+      "c_scale": 1.0,
+      "plan_prior_weight": 0.0,
+      "auto_candidates": false,
+      "determinization_pool": 4,
+      "progressive_widening": false,
+      "tree_reuse": false,
+      "endgame_solver": false
+    },
+    "opponents": {
+      "greedy": {
+        "search": null,
+        "pairs": 100,
+        "wins": 198,
+        "losses": 2,
+        "draws": 0,
+        "deadlocks": 0,
+        "win_rate": 0.99,
+        "score_rate": 0.99,
+        "score_rate_paired_ci95": [
+          0.975,
+          1.0
+        ],
+        "bootstrap_seed": 4009,
+        "mean_player_turns": {
+          "contender": 24.93,
+          "opponent": 24.93
+        },
+        "player_turns": {
+          "contender": {
+            "min": 20,
+            "median": 25.0,
+            "max": 31
+          },
+          "opponent": {
+            "min": 20,
+            "median": 25.0,
+            "max": 31
+          }
+        },
+        "mean_score_diff": 8.785,
+        "s_per_turn": {
+          "contender": 0.15591228060569595,
+          "opponent": 0.13944683547934217
+        }
+      },
+      "wave-0100": {
+        "search": {
+          "simulations": 64,
+          "depth": null,
+          "candidates": null,
+          "value_weight": 1.0,
+          "gumbel_scale": 0.0,
+          "q_norm": "none",
+          "turn_depth": null,
+          "c_visit": 50.0,
+          "c_scale": 1.0,
+          "plan_prior_weight": 0.0,
+          "auto_candidates": false,
+          "determinization_pool": 0,
+          "progressive_widening": false,
+          "tree_reuse": false,
+          "endgame_solver": false
+        },
+        "pairs": 100,
+        "wins": 171,
+        "losses": 28,
+        "draws": 1,
+        "deadlocks": 0,
+        "win_rate": 0.855,
+        "score_rate": 0.8575,
+        "score_rate_paired_ci95": [
+          0.81,
+          0.9
+        ],
+        "bootstrap_seed": 4009,
+        "mean_player_turns": {
+          "contender": 28.17,
+          "opponent": 28.17
+        },
+        "player_turns": {
+          "contender": {
+            "min": 23,
+            "median": 28.0,
+            "max": 34
+          },
+          "opponent": {
+            "min": 23,
+            "median": 28.0,
+            "max": 34
+          }
+        },
+        "mean_score_diff": 3.885,
+        "s_per_turn": {
+          "contender": 0.2786184415335463,
+          "opponent": 0.28067626171459004
+        }
+      }
+    }
+  },
+  "referee": {
+    "url": "https://github.com/inhabae/Splendor-Ref",
+    "commit": "118f894e80b62a65f42b4b20d7a16d8a96a37fec",
+    "compiler": "MSVC 19.43, x64",
+    "catalog_match": {
+      "cards": 90,
+      "nobles": 10
+    },
+    "gate": {
+      "games": 10,
+      "turns": 578,
+      "first_seed": 40090,
+      "pairs": 5,
+      "state_mismatches": 0,
+      "main_mask_mismatches": 0,
+      "illegal_moves": 0,
+      "fallbacks": 0
+    },
+    "model_smoke": {
+      "formal": false,
+      "seed": 40100,
+      "device": "cuda",
+      "dtype": "float32",
+      "simulations": 64,
+      "determinization_pool": 4,
+      "games": [
+        {
+          "board_seed": 40100,
+          "contender_seat": 0,
+          "outcome": "wins",
+          "reason": "score",
+          "scores": [
+            15,
+            6
+          ],
+          "score_diff": 9,
+          "turns": 50,
+          "policy_seconds_by_seat": [
+            5.877556699997513,
+            0.019742100019357167
+          ]
+        },
+        {
+          "board_seed": 40100,
+          "contender_seat": 1,
+          "outcome": "wins",
+          "reason": "score",
+          "scores": [
+            8,
+            16
+          ],
+          "score_diff": 8,
+          "turns": 48,
+          "policy_seconds_by_seat": [
+            0.020830000008572824,
+            5.271580500004347
+          ]
+        }
+      ]
+    }
+  },
+  "external": {
+    "splendorust": {
+      "url": "https://github.com/paytonjjones/splendorust",
+      "commit": "1828507b8d2f0e02bc03d102b9c6d29a54fa8d57",
+      "weight": "entity-onehot-generation-one-puct6400",
+      "rust_wasm_sha256": "57f6e227f8ac0382b7fa67dba6b58ec6663d1f635c7b9f583937867cd6692deb",
+      "upstream_simulations": 6400,
+      "cli_strong": "StrongHeuristicAgent",
+      "benchmark_status": "skipped_rule_gate",
+      "formal_games": 0,
+      "simulations": null,
+      "inference_backend": null,
+      "metrics": null,
+      "witness": {
+        "seed": 3,
+        "turn": 56,
+        "seat": 2,
+        "take": [
+          "white",
+          "blue",
+          "green"
+        ],
+        "score_before": 9,
+        "splendorust_score_after": 12,
+        "referee_awards_noble_on_take": false
+      }
+    },
+    "alpha-zero-general": {
+      "url": "https://github.com/cestpasphoto/alpha-zero-general",
+      "commit": "c027a37f33a69d78c84c956e78b1bd962294b288",
+      "weight": "splendor/pretrained_2players.pt",
+      "weight_sha256": "15e2b28ecdfd3757b9cdc39d79d1fecf5060c227186cda7fa092ca556e78e048",
+      "benchmark_status": "skipped_rule_gate",
+      "formal_games": 0,
+      "simulations": null,
+      "inference_backend": null,
+      "metrics": null,
+      "witness": {
+        "referee_seed": 40090,
+        "bank": [
+          4,
+          4,
+          4,
+          4,
+          4,
+          5
+        ],
+        "move": "TAKE white",
+        "alpha_zero_general_action": 30,
+        "alpha_zero_general_legal": true,
+        "referee_legal": false
+      }
+    }
+  }
+}
