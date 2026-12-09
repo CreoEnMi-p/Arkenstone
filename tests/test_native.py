@@ -142,8 +142,8 @@ def test_native_500_features_and_conditional_samples(native, catalogs):
         np.testing.assert_array_equal(legal, torch.stack([row[1] for row in python_rows]).numpy())
 
 
-@pytest.mark.parametrize("pool", [0, 8])
-def test_native_search_matches_python_batches_and_ignores_real_hidden_assignments(native, catalog, pool):
+@pytest.mark.parametrize(("pool", "widen"), [(0, False), (8, False), (8, True)])
+def test_native_search_matches_python_batches_and_ignores_real_hidden_assignments(native, catalog, pool, widen):
     torch = pytest.importorskip("torch")
     from dataclasses import replace
     from agents.neural import NeuralAgent
@@ -168,7 +168,7 @@ def test_native_search_matches_python_batches_and_ignores_real_hidden_assignment
     assert mask == changed.legal_mask()
     config = SearchConfig(131, gumbel_scale=1.0, q_norm="minmax", turn_depth=2,
                           auto_candidates=bool(pool), c_scale=0.2 if pool else 1.0,
-                          determinization_pool=pool)
+                          determinization_pool=pool, progressive_widening=widen)
     requests = [
         SearchRequest(obs, mask, neural.decide(obs, mask), Random(43), config),
         SearchRequest(changed.get_observation(world.active_player), mask, neural.decide(obs, mask), Random(43),
@@ -202,6 +202,68 @@ def test_native_search_matches_python_batches_and_ignores_real_hidden_assignment
         assert result.probabilities == pytest.approx(reference.probabilities, abs=1e-5)
         assert result.value == pytest.approx(reference.value, abs=1e-6)
         assert native_request.rng.getstate() == python_request.rng.getstate()
+
+def test_native_tree_reuse_round_trip_requires_the_played_public_continuation(native, catalog):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from agents.neural import NeuralDecision
+    from engine import ACTION_COUNT, LegalMask
+    from search.gumbel import SearchConfig
+    from search.gumbel_native import NativeSearchRequest, ReuseSession, native_search_batch
+
+    world = WorldState.new(catalog, seed=91, first_player=1)
+    world.step(Action.RESERVE_DECK)
+    assert world.active_player == 0
+    opening, reply = Action.TAKE_DOUBLE, Action.TAKE_DOUBLE + 1
+    backend = NativeBackend(native, catalog)
+    config = SearchConfig(64, depth=4, tree_reuse=True)
+    agent = SimpleNamespace(model=SimpleNamespace(config=SimpleNamespace(
+        physics_enabled=False, color_entities=False,
+    )))
+
+    class ScriptedEvaluator:
+        independent_batches = False
+
+        def refresh_weights(self):
+            pass
+
+        def launch(self, tokens, masks, *, lane):
+            logits = np.where(masks, -70.0, -np.inf).astype(np.float32)
+            logits[np.arange(len(masks)), masks.argmax(axis=1)] = -1.0
+            logits[masks[:, reply], reply] = 0.0
+            return SimpleNamespace(result=lambda: (logits, np.full(len(masks), 0.5, dtype=np.float32)))
+
+    def search(world, mask, reuse):
+        p = 1 / mask.bits.bit_count()
+        policy = NeuralDecision(next(mask.actions()), tuple(p if mask[i] else 0.0 for i in range(ACTION_COUNT)),
+                                0.0, 0.0, (), 0.0)
+        obs = backend.pack(world.get_observation(world.active_player))
+        request = NativeSearchRequest(mask, policy, Random(74), config, reuse=reuse)
+        return native_search_batch(backend, [obs], [request], agent, evaluator=ScriptedEvaluator())[0]
+
+    session = ReuseSession()
+    assert search(world, LegalMask(1 << opening), session).action == opening
+    for action in (opening, reply):
+        world.step(action)
+        session.record(action)
+    changed = world.clone()
+    reserve = changed.players[1].reserves[0]
+    changed.players[1].reserves[0] = replace(reserve, card=changed.decks[0][0])
+    changed.decks[0][0] = reserve.card
+    changed.decks[1].reverse()
+
+    alternate = ReuseSession(session.tree, session.played.copy())
+    wrong_trace = ReuseSession(session.tree, [opening, Action.TAKE_DOUBLE + 2])
+    mask = world.legal_mask()
+    exact = search(world, mask, session)
+    assert exact.tree_reuse_hit and mask[exact.action]
+    assert sum(exact.visits) == config.simulations
+    assert exact == search(changed, changed.legal_mask(), alternate)
+    assert not search(world, mask, wrong_trace).tree_reuse_hit
+
 
 
 def test_native_determination_spills_for_large_custom_catalogs(native):

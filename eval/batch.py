@@ -108,7 +108,7 @@ def choose_batch(cases, backend, telemetry, evaluators, *, double_buffer=False, 
                     actions[index] = plan.action
                 else:
                     request = (SearchRequest(obs, mask, decision, policy.rng, policy.search) if python else
-                               NativeSearchRequest(mask, decision, policy.rng, policy.search, search_rng))
+                               NativeSearchRequest(mask, decision, policy.rng, policy.search, search_rng, policy.reuse))
                     pending.append((index, policy, plan, position, request))
             else:
                 actions[index] = decision.action

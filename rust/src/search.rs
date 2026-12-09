@@ -1,12 +1,17 @@
-use crate::engine::{actions, Mask, Observation, Position, Unseen, World, ACTIONS, RESERVE_LIMIT};
+use crate::endgame::{self, Tactic};
+use crate::engine::{
+    actions, Catalog, Mask, Observation, Phase, Position, Unseen, World, ACTIONS, BUY_RESERVED,
+    RESERVE_LIMIT, RESERVE_MARKET,
+};
 use crate::random::{mix64, Random, Xoshiro};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
-pub type ConfigWire = (
+type BaseConfigWire = (
     usize,
     Option<usize>,
     Option<usize>,
@@ -19,6 +24,12 @@ pub type ConfigWire = (
     bool,
     usize,
 );
+
+#[derive(pyo3::FromPyObject)]
+pub enum ConfigWire {
+    Advanced((BaseConfigWire, bool, bool)),
+    Base(BaseConfigWire),
+}
 
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -33,12 +44,18 @@ pub struct Config {
     c_scale: f64,
     auto_candidates: bool,
     determinization_pool: usize,
+    progressive_widening: bool,
+    pub endgame_solver: bool,
 }
 
 impl TryFrom<ConfigWire> for Config {
     type Error = &'static str;
 
     fn try_from(wire: ConfigWire) -> Result<Self, Self::Error> {
+        let (wire, progressive_widening, endgame_solver) = match wire {
+            ConfigWire::Advanced(advanced) => advanced,
+            ConfigWire::Base(base) => (base, false, false),
+        };
         let (
             simulations,
             depth,
@@ -67,6 +84,9 @@ impl TryFrom<ConfigWire> for Config {
         {
             return Err("invalid search weight");
         }
+        if progressive_widening && determinization_pool == 0 {
+            return Err("progressive widening requires a positive determinization pool");
+        }
         Ok(Self {
             simulations,
             depth,
@@ -79,6 +99,8 @@ impl TryFrom<ConfigWire> for Config {
             c_scale,
             auto_candidates,
             determinization_pool,
+            progressive_widening,
+            endgame_solver,
         })
     }
 }
@@ -107,6 +129,7 @@ struct Edge {
     visits: usize,
     total: f64,
     pending: usize,
+    carried: (usize, f64),
 }
 
 impl Edge {
@@ -118,14 +141,22 @@ impl Edge {
             visits: 0,
             total: 0.0,
             pending: 0,
+            carried: (0, 0.0),
         }
     }
     fn q(&self, fallback: f64) -> f64 {
-        if self.visits > 0 {
-            self.total / self.visits as f64
+        if self.count() > 0 {
+            self.sum() / self.count() as f64
         } else {
             fallback
         }
+    }
+    fn count(&self) -> usize {
+        self.visits + self.carried.0
+    }
+
+    fn sum(&self) -> f64 {
+        self.total + self.carried.1
     }
 }
 
@@ -171,11 +202,11 @@ impl Node {
         let mut weighted = 0.0;
         let mut total = 0.0;
         for edge in edges {
-            if edge.visits > 0 {
-                visits += edge.visits;
+            if edge.count() > 0 {
+                visits += edge.count();
                 weight += edge.prior;
                 weighted += edge.prior * edge.q(self.value);
-                total += edge.total;
+                total += edge.sum();
             }
         }
         let mixed = if visits == 0 {
@@ -199,7 +230,7 @@ impl Node {
             *target = q;
             low = low.min(q);
             high = high.max(q);
-            most = most.max(edge.visits);
+            most = most.max(edge.count());
         }
         let multiplier = config.value_weight * config.c_scale * (config.c_visit + most as f64);
         if config.minmax {
@@ -220,12 +251,12 @@ impl Node {
         let mut count = 1;
         for (value, edge) in values.iter_mut().zip(edges) {
             *value += edge.logit;
-            count += edge.visits + edge.pending;
+            count += edge.count() + edge.pending;
         }
         softmax(values);
         let mut best = (0, f64::NEG_INFINITY);
         for (index, (&value, edge)) in values.iter().zip(edges).enumerate() {
-            let score = value - (edge.visits + edge.pending) as f64 / count as f64;
+            let score = value - (edge.count() + edge.pending) as f64 / count as f64;
             if score > best.1 {
                 best = (index, score);
             }
@@ -261,7 +292,7 @@ impl Node {
 
 // Prefix IDs preserve every publicly visible transition. The byte key stores
 // exact fields in a self-delimiting layout, including the order of public lists.
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 struct PublicBranch {
     previous: usize,
     action: usize,
@@ -376,6 +407,7 @@ fn card_code(card: Option<usize>) -> usize {
 
 pub struct Leaf {
     node: usize,
+    persist: bool,
     pub observation: Observation,
     pub mask: Mask,
 }
@@ -417,6 +449,46 @@ impl SearchRng {
     }
 }
 
+type Trail = SmallVec<[usize; 8]>;
+type ReuseKey = (Trail, PublicBranch, PrivateCards);
+type Counts = Vec<(usize, usize, f64)>;
+
+// A seat's session stores public prefixes and only its own edge statistics.
+// Simulation worlds, deck order and opposing information sets die with Root.
+pub struct ReuseTree {
+    catalog: Arc<Catalog>,
+    actor: usize,
+    first: usize,
+    target: i64,
+    branches: FxHashMap<ReuseKey, Counts>,
+}
+
+#[derive(Default)]
+struct Reuse {
+    prior: FxHashMap<ReuseKey, Counts>,
+    nodes: FxHashMap<ReuseKey, usize>,
+    pending: FxHashMap<usize, Counts>,
+    hit: bool,
+}
+
+impl Reuse {
+    fn key(trail: Trail, position: &Position, decks: [usize; 3]) -> ReuseKey {
+        let (branch, own) = PublicBranch::new(0, 0, position, decks);
+        (trail, branch, own)
+    }
+
+    fn restore(edges: &mut [Edge], counts: &Counts) -> bool {
+        let mut hit = false;
+        for edge in edges {
+            if let Ok(i) = counts.binary_search_by_key(&edge.action, |row| row.0) {
+                edge.carried = (counts[i].1, counts[i].2);
+                hit = true;
+            }
+        }
+        hit
+    }
+}
+
 pub struct Root {
     observation: Observation,
     rng: SearchRng,
@@ -437,6 +509,10 @@ pub struct Root {
     profile_ns: Option<[u64; 3]>,
     wave_samples: usize,
     stop_when_dominant: bool,
+    refills: FxHashMap<(usize, usize), SmallVec<[usize; 4]>>,
+    reuse: Option<Reuse>,
+    solver_attempted: bool,
+    tactic: Option<Tactic>,
 }
 
 pub type SearchResult = (usize, Vec<f64>, f64, Vec<usize>, usize, f64, Vec<u32>);
@@ -465,6 +541,11 @@ impl Root {
         if mask & !legal != 0 {
             return Err("search mask contains an illegal action");
         }
+        let (solver_attempted, tactic) = if config.endgame_solver {
+            endgame::root_tactic(&observation, mask)?
+        } else {
+            (false, None)
+        };
         let mut rng = rng.into();
         let edges: Vec<_> = actions(mask)
             .map(|action| Edge::new(action, policy[action], policy[action].max(1e-30).ln()))
@@ -472,7 +553,7 @@ impl Root {
         let perturbed: Vec<_> = edges
             .iter()
             .map(|edge| {
-                if config.gumbel_scale == 0.0 {
+                if config.gumbel_scale == 0.0 || tactic.is_some() {
                     edge.logit
                 } else {
                     let uniform = rng.uniform();
@@ -508,7 +589,11 @@ impl Root {
             information_sets: FxHashMap::default(),
             active,
             perturbed,
-            remaining: config.simulations,
+            remaining: if tactic.is_some() {
+                0
+            } else {
+                config.simulations
+            },
             in_round: 0,
             paths: Vec::new(),
             max_depth: 0,
@@ -516,6 +601,78 @@ impl Root {
             profile_ns: None,
             wave_samples: 1,
             stop_when_dominant: false,
+            refills: FxHashMap::default(),
+            reuse: None,
+            solver_attempted,
+            tactic,
+        })
+    }
+
+    pub fn enable_reuse(&mut self, prior: Option<&ReuseTree>, played: &[usize]) {
+        let mut reuse = Reuse::default();
+        let obs = &self.observation;
+        if let Some(prior) = prior.filter(|prior| {
+            !played.is_empty()
+                && prior.actor == obs.viewer
+                && prior.first == obs.position.first
+                && prior.target == obs.position.target
+                && Arc::ptr_eq(&prior.catalog, &obs.catalog)
+        }) {
+            let mut key = Reuse::key(Trail::from_slice(played), &obs.position, obs.deck_sizes);
+            if let Some(counts) = prior.branches.get(&key) {
+                reuse.hit = Reuse::restore(&mut self.edges, counts);
+                if reuse.hit {
+                    for ((trail, board, own), counts) in &prior.branches {
+                        if trail.starts_with(played) && trail.len() > played.len() {
+                            key = (
+                                Trail::from_slice(&trail[played.len()..]),
+                                board.clone(),
+                                *own,
+                            );
+                            reuse.prior.insert(key, counts.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.reuse = Some(reuse);
+    }
+
+    pub fn tuning(&self) -> (bool, Option<&'static str>, bool) {
+        (
+            self.solver_attempted,
+            self.tactic.map(|(_, reason)| reason),
+            self.reuse.as_ref().is_some_and(|reuse| reuse.hit),
+        )
+    }
+
+    pub fn take_reuse(&mut self) -> Option<ReuseTree> {
+        let reuse = self.reuse.take()?;
+        let winner = self.edges[self.active[0]].action;
+        let branches = reuse
+            .nodes
+            .into_iter()
+            .filter_map(|(key, node)| {
+                if key.0.first() != Some(&winner) {
+                    return None;
+                }
+                let counts: Counts = self.edges[self.nodes[node].edges.clone()]
+                    .iter()
+                    .filter(|edge| edge.count() > 0)
+                    .map(|edge| {
+                        let count = edge.count().min(8);
+                        (edge.action, count, edge.q(0.0) * count as f64)
+                    })
+                    .collect();
+                (!counts.is_empty()).then_some((key, counts))
+            })
+            .collect();
+        Some(ReuseTree {
+            catalog: self.observation.catalog.clone(),
+            actor: self.observation.viewer,
+            first: self.observation.position.first,
+            target: self.observation.position.target,
+            branches,
         })
     }
 
@@ -545,14 +702,14 @@ impl Root {
         }
         let future = self.remaining as f64;
         let edges = &self.edges[self.nodes[0].edges.clone()];
-        let most = edges.iter().map(|edge| edge.visits).max().unwrap_or(0) as f64;
+        let most = edges.iter().map(Edge::count).max().unwrap_or(0) as f64;
         let scale = self.config.value_weight * self.config.c_scale;
         let low_scale = scale * (self.config.c_visit + most);
         let high_scale = scale
             * (self.config.c_visit + most + future)
             * if self.config.minmax { 40.0 } else { 1.0 };
-        let low = |edge: &Edge| (edge.total - future) / (edge.visits as f64 + future);
-        let high = |edge: &Edge| (edge.total + future) / (edge.visits as f64 + future);
+        let low = |edge: &Edge| (edge.sum() - future) / (edge.count() as f64 + future);
+        let high = |edge: &Edge| (edge.sum() + future) / (edge.count() as f64 + future);
         self.active.iter().copied().find(|&candidate| {
             self.active
                 .iter()
@@ -661,13 +818,36 @@ impl Root {
         let mut node = 0;
         let mut index = index;
         let mut history = 0;
+        let mut trail = self.reuse.as_ref().map(|_| Trail::new());
         let outcome = loop {
-            let edge = &mut self.edges[self.nodes[node].edges.start + index];
+            let edge_index = self.nodes[node].edges.start + index;
+            let edge = &mut self.edges[edge_index];
             let action = edge.action;
             edges.push((node, index));
             edge.pending += 1;
             let stepping = profiling.then(Instant::now);
+            let market = self
+                .config
+                .progressive_widening
+                .then_some(world.position.market);
+            let decks_before = trail.as_ref().map(|_| world.deck_sizes());
+            let pos = &world.position;
+            if trail.is_some()
+                && pos.active != self.observation.viewer
+                && pos.phase == Phase::Main
+                && (BUY_RESERVED..RESERVE_MARKET).contains(&action)
+                && pos.players[pos.active].reserves[action - BUY_RESERVED].hidden
+            {
+                trail = None;
+            }
             world.step_legal(action);
+            let decks = world.deck_sizes();
+            if decks_before.is_some_and(|before| before != decks) {
+                trail = None;
+            }
+            if let Some(trail) = &mut trail {
+                trail.push(action);
+            }
             if let Some(start) = stepping {
                 timings[1] += start.elapsed().as_nanos() as u64;
             }
@@ -687,15 +867,52 @@ impl Root {
             // the only fields that can distinguish two of that player's observations.
             let indexing = profiling.then(Instant::now);
             let actor = world.position.active;
-            let (branch, hidden) =
-                PublicBranch::new(history, action, &world.position, world.deck_sizes());
-            let next = self.public.len() + 1;
-            history = *self.public.entry(branch).or_insert(next);
-            if let Some(&existing) = self.information_sets.get(&(history, hidden)) {
+            let refill = market.and_then(|before| {
+                before
+                    .iter()
+                    .zip(world.position.market)
+                    .find_map(|(&old, card)| (old != card).then_some(card).flatten())
+            });
+            let persist = refill.is_none_or(|card| {
+                let outcomes = self.refills.entry((node, index)).or_default();
+                if outcomes.contains(&card) {
+                    return true;
+                }
+                let admit = outcomes.len() < (edge.visits + edge.pending).isqrt();
+                if admit {
+                    outcomes.push(card);
+                }
+                admit
+            });
+            let mut infoset = None;
+            if persist {
+                let (branch, hidden) = PublicBranch::new(history, action, &world.position, decks);
+                let next = self.public.len() + 1;
+                history = *self.public.entry(branch).or_insert(next);
+                infoset = Some((history, hidden));
+            }
+            if let Some(&existing) = infoset
+                .as_ref()
+                .and_then(|key| self.information_sets.get(key))
+            {
                 node = existing;
             } else {
                 node = self.nodes.len();
-                self.information_sets.insert((history, hidden), node);
+                if let Some(key) = infoset {
+                    self.information_sets.insert(key, node);
+                    if let Some((reuse, trail)) = self
+                        .reuse
+                        .as_mut()
+                        .zip(trail.as_ref())
+                        .filter(|_| actor == self.observation.viewer)
+                    {
+                        let key = Reuse::key(trail.clone(), &world.position, decks);
+                        if let Some(counts) = reuse.prior.remove(&key) {
+                            reuse.pending.insert(node, counts);
+                        }
+                        reuse.nodes.insert(key, node);
+                    }
+                }
                 self.nodes.push(Node {
                     actor,
                     value: 0.0,
@@ -703,6 +920,7 @@ impl Root {
                 });
                 leaves.push(Leaf {
                     node,
+                    persist,
                     observation: world.observation(actor),
                     mask: world.legal_mask(),
                 });
@@ -743,7 +961,19 @@ impl Root {
             .zip(logits.as_chunks::<ACTIONS>().0)
             .zip(values)
         {
-            self.nodes[leaf.node].expand(&mut self.edges, leaf.mask, logits, value)?;
+            let node = &mut self.nodes[leaf.node];
+            if leaf.persist {
+                node.expand(&mut self.edges, leaf.mask, logits, value)?;
+                if let Some(counts) = self
+                    .reuse
+                    .as_mut()
+                    .and_then(|reuse| reuse.pending.remove(&leaf.node))
+                {
+                    Reuse::restore(&mut self.edges[node.edges.clone()], &counts);
+                }
+            } else {
+                node.value = bounded_value(value as f64)?;
+            }
         }
         let root_actor = self.observation.viewer;
         for path in self.paths.drain(..) {
@@ -776,6 +1006,28 @@ impl Root {
     pub fn result_with_state(&self, include_rng: bool) -> Result<SearchResult, &'static str> {
         if !self.done() {
             return Err("search is still running");
+        }
+        if let Some((action, reason)) = self.tactic {
+            let mut policy = vec![0.0; ACTIONS];
+            policy[action] = 1.0;
+            let value = if reason.starts_with("forced") {
+                1.0
+            } else {
+                self.nodes[0].value
+            };
+            return Ok((
+                action,
+                policy,
+                value,
+                vec![0; ACTIONS],
+                0,
+                0.0,
+                if include_rng {
+                    self.rng.state()
+                } else {
+                    Vec::new()
+                },
+            ));
         }
         let root = &self.nodes[0];
         let edges = &self.edges[root.edges.clone()];
@@ -825,9 +1077,9 @@ mod tests {
     }
 
     fn settings(sims: usize, scale: f64) -> Config {
-        Config::try_from((
+        Config::try_from(ConfigWire::Base((
             sims, None, None, 1.0, 0.0, false, None, 50.0, scale, false, 0,
-        ))
+        )))
         .unwrap()
     }
 
@@ -1084,6 +1336,58 @@ mod tests {
     }
 
     #[test]
+    fn widening_backs_up_fresh_refills_without_retaining_drawn_cards_between_roots() {
+        let catalog = Arc::new(
+            Catalog::new(
+                (0..20)
+                    .map(|id| Card {
+                        id,
+                        level: 1,
+                        color: 0,
+                        points: 0,
+                        cost: [0; 5],
+                    })
+                    .collect(),
+                vec![],
+            )
+            .unwrap(),
+        );
+        let world = World::new(catalog, 2, 15, 0, &mut random()).unwrap();
+        let mut config = settings(32, 1.0);
+        config.progressive_widening = true;
+        config.determinization_pool = 16;
+        config.depth = Some(3);
+        let mut policy = [0.0; ACTIONS];
+        policy[BUY_MARKET] = 1.0;
+        let mut root = Root::new(
+            world.observation(0),
+            bit(BUY_MARKET),
+            &policy,
+            0.0,
+            random(),
+            config,
+        )
+        .unwrap();
+        root.enable_reuse(None, &[]);
+        let mut transient = 0;
+        while !root.done() {
+            let leaves = root.prepare().unwrap();
+            transient += leaves.iter().filter(|leaf| !leaf.persist).count();
+            finish_wave(&mut root, &leaves, 0.5);
+        }
+        assert!(
+            transient > 0,
+            "overflow refills still receive leaf evaluation"
+        );
+        assert!(root.refills[&(0, 0)].len() <= 32_usize.isqrt());
+        let (action, distribution, _, visits, _, _, _) = root.result().unwrap();
+        assert_eq!(action, BUY_MARKET);
+        assert_eq!(visits[action], 32);
+        assert_eq!(distribution[action], 1.0);
+        assert!(root.take_reuse().unwrap().branches.is_empty());
+    }
+
+    #[test]
     fn shared_public_history_rejoins_hidden_assignments_and_keeps_private_legality() {
         let catalog = Arc::new(
             Catalog::new(
@@ -1130,6 +1434,7 @@ mod tests {
             settings(32, 0.0),
         )
         .unwrap();
+        root.enable_reuse(None, &[]);
         while !root.done() {
             let leaves = root.prepare().unwrap();
             let rows: Vec<_> = leaves
@@ -1194,5 +1499,57 @@ mod tests {
         assert!(edge.visits > 1);
         assert_eq!(edge.pending, 0);
         assert_eq!(root.result().unwrap().3[root_action], 32);
+
+        let prior = root.take_reuse().unwrap();
+        assert!(prior
+            .branches
+            .keys()
+            .all(|(_, _, own)| *own == [0; RESERVE_LIMIT]));
+        assert!(prior.branches.keys().all(|(trail, _, _)| trail.len() >= 2));
+        assert!(prior
+            .branches
+            .keys()
+            .all(|(trail, _, _)| !trail.contains(&BUY_RESERVED)));
+        world.step(root_action).unwrap();
+        let mut different_move = world.clone();
+        different_move.step(TAKE_DOUBLE + 3).unwrap();
+        world.step(reply).unwrap();
+        let mut changed = world.clone();
+        let reserve = &mut changed.position.players[1].reserves[0];
+        std::mem::swap(reserve.card.as_mut().unwrap(), &mut changed.decks[0][0]);
+        let follow = |world: &World, played: &[usize]| {
+            let mut root = Root::new(
+                world.observation(0),
+                world.legal_mask(),
+                &[1.0 / ACTIONS as f64; ACTIONS],
+                0.0,
+                random(),
+                settings(32, 0.2),
+            )
+            .unwrap();
+            root.enable_reuse(Some(&prior), played);
+            let hit = root.tuning().2;
+            let result = run(root, 0.5);
+            assert_eq!(result.3.iter().sum::<usize>(), 32);
+            assert_ne!(world.legal_mask() & bit(result.0), 0);
+            assert!(result
+                .3
+                .iter()
+                .enumerate()
+                .all(|(i, &count)| count == 0 || world.legal_mask() & bit(i) != 0));
+            (hit, result)
+        };
+        let played = [root_action, reply];
+        let original = follow(&world, &played);
+        assert!(original.0, "exact public continuation must reuse visits");
+        assert_eq!(original, follow(&changed, &played));
+        assert!(
+            !follow(&different_move, &played).0,
+            "a mismatched board invalidates the subtree"
+        );
+        assert!(
+            !follow(&world, &[root_action, TAKE_DOUBLE + 3]).0,
+            "a different action trace invalidates the subtree"
+        );
     }
 }

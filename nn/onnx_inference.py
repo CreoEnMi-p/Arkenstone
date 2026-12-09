@@ -59,7 +59,12 @@ class OnnxAgent:
         self.model = SimpleNamespace(config=evaluator.config)
         self.rng = Random(seed)
         self.search = search
-        self.endgame = endgame
+        self.endgame = endgame and not (search is not None and search.endgame_solver)
+        self.reuse = None
+        if search is not None and search.tree_reuse:
+            from search.gumbel_native import ReuseSession
+
+            self.reuse = ReuseSession()
         self.wave_samples = wave_samples
         self.dominant_stop = dominant_stop
         self.telemetry: Counter[str] = Counter()
@@ -109,10 +114,16 @@ class OnnxAgent:
         probabilities = tuple(torch.from_numpy(logits[0]).softmax(dim=0).tolist())
         decision = NeuralDecision(action, probabilities, 0.0, float(values[0]), (), 0.0)
         rng = schedule.pop("search_rng")
-        request = NativeSearchRequest(mask, decision, self.rng, self.search, rng)
+        request = NativeSearchRequest(mask, decision, self.rng, self.search, rng, self.reuse)
         result = native_search_batch(backend, [position], [request], self, telemetry,
                                      evaluator=self.evaluator, **schedule)[0]
-        if not self.endgame:
+        if result.solver_attempted:
+            self._record_endgame(result.tactic)
+        if result.tactic is not None:
+            return result.action
+        if self.reuse is not None:
+            self.telemetry.update(tree_reuse_searches=1, tree_reuse_hits=result.tree_reuse_hit)
+        if not self.endgame and not result.solver_attempted:
             self.telemetry["system2"] += 1
         self.telemetry.update(("gumbel", "gate:always"))
         simulations = sum(result.visits)

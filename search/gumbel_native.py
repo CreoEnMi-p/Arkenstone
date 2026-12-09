@@ -1,6 +1,6 @@
 """Bridge native Gumbel waves to a single GPU owner."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from random import Random
 
 from agents.neural import NeuralDecision
@@ -10,6 +10,20 @@ from nn.native_inference import NativeEvaluator, measured
 from .gumbel import SearchConfig, SearchResult
 
 
+@dataclass
+class ReuseSession:
+    tree: object = None
+    played: list[int] = field(default_factory=list)
+
+    def record(self, action: int) -> None:
+        if self.tree is not None:
+            self.played.append(action)
+
+    def replace(self, tree) -> None:
+        self.tree = tree
+        self.played.clear()
+
+
 @dataclass(frozen=True)
 class NativeSearchRequest:
     mask: LegalMask
@@ -17,6 +31,7 @@ class NativeSearchRequest:
     rng: Random
     config: SearchConfig
     search_rng: str = "mt19937"
+    reuse: ReuseSession | None = None
 
 
 def _run_waves(searches, scorer, telemetry, profile, double_buffer):
@@ -60,9 +75,12 @@ def _run_waves(searches, scorer, telemetry, profile, double_buffer):
 
 
 def native_config(config):
-    return (config.simulations, config.depth, config.candidates, config.value_weight,
+    base = (config.simulations, config.depth, config.candidates, config.value_weight,
             config.gumbel_scale, config.q_norm == "minmax", config.turn_depth, config.c_visit,
             config.c_scale, config.auto_candidates, config.determinization_pool)
+    if config.progressive_widening or config.endgame_solver:
+        return base, config.progressive_widening, config.endgame_solver
+    return base
 
 
 def _run_buffered(search, runtime, telemetry, profile):
@@ -92,6 +110,16 @@ def _run_buffered(search, runtime, telemetry, profile):
 
 
 def native_search_batch(backend, positions, requests, agent, telemetry=None, *, evaluator=None, double_buffer=False, wave_samples=1, dominant_stop=False):
+    sessions = [getattr(request, "reuse", None) for request in requests]
+    use_reuse = any(session is not None for session in sessions)
+    use_tuning = use_reuse or any(request.config.endgame_solver for request in requests)
+    if any(request.config.tree_reuse != (session is not None)
+           for request, session in zip(requests, sessions, strict=True)):
+        raise ValueError("tree reuse requires a per-game, per-seat session")
+    advanced = use_tuning or any(request.config.progressive_widening for request in requests)
+    if advanced and not hasattr(backend.module.SearchBatch, "tuning"):
+        raise RuntimeError("Search tuning requires the current Rust extension. "
+                           "Install it with python -m pip install --upgrade ./rust")
     rng_states = [request.rng.getstate() for request in requests]
     jobs = []
     seed_source = None
@@ -115,9 +143,11 @@ def native_search_batch(backend, positions, requests, agent, telemetry=None, *, 
     options = backend.encoding_options(agent.model.config.color_entities)
     if wave_samples != 1 or dominant_stop:
         options.update(wave_samples=wave_samples, dominant_stop=dominant_stop)
+    reuse = [None if session is None else (session.tree, session.played) for session in sessions]
     searches = [
         measured(profile, "ffi_init_wall", backend.module.SearchBatch,
-                 jobs[lane::lanes], agent.model.config.physics_enabled, profile is not None, **options)
+                 jobs[lane::lanes], agent.model.config.physics_enabled, profile is not None, **options,
+                 **({"reuse": reuse[lane::lanes]} if use_reuse else {}))
         for lane in range(lanes)
     ]
     if runtime is None:
@@ -126,6 +156,8 @@ def native_search_batch(backend, positions, requests, agent, telemetry=None, *, 
         _run_buffered(searches[0], runtime, telemetry, profile)
 
     by_lane = [measured(profile, "ffi_results_wall", search.results) for search in searches]
+    tuning = [search.tuning() for search in searches] if use_tuning else None
+    trees = [search.take_reuse() for search in searches] if use_reuse else None
     if profile is not None:
         fields = ("determination_cpu", "step_cpu", "infoset_cpu", "leaf_encoding_wall")
         for search in searches:
@@ -133,7 +165,12 @@ def native_search_batch(backend, positions, requests, agent, telemetry=None, *, 
                 profile[field] += time
     results = []
     for index, (request, (version, random_state, gaussian)) in enumerate(zip(requests, rng_states, strict=True)):
-        action, policy, value, visits, max_depth, mean_depth, advanced = by_lane[index % lanes][index // lanes]
+        lane, slot = index % lanes, index // lanes
+        action, policy, value, visits, max_depth, mean_depth, advanced = by_lane[lane][slot]
+        attempted, tactic, hit = tuning[lane][slot] if tuning is not None else (False, None, False)
         request.rng.setstate((version, tuple(advanced) if advanced else random_state, gaussian))
-        results.append(SearchResult(action, tuple(policy), value, tuple(visits), max_depth, mean_depth))
+        if sessions[index] is not None:
+            sessions[index].replace(trees[lane][slot])
+        results.append(SearchResult(action, tuple(policy), value, tuple(visits), max_depth, mean_depth,
+                                    tactic=tactic, solver_attempted=attempted, tree_reuse_hit=hit))
     return results

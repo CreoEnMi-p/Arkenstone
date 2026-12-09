@@ -29,7 +29,7 @@ from nn.checkpoints import load_checkpoint, save_checkpoint, with_plans
 from nn.models import PLAN_MODES, ModelConfig, Prediction, build_model
 from nn.native_inference import LeafEvaluator, NativeEvaluator, PipelineEvaluator, measured
 from nn.plan_encoding import PLAN_FIRST
-from search.cli import add_search_tuning_args
+from search.cli import add_search_tuning_args, search_tuning
 from search.endgame import private_finish_cards, solve_endgame
 from search.gumbel import SearchConfig, SearchRequest, gumbel_search_batch
 from search.gumbel_native import NativeSearchRequest, native_search_batch
@@ -76,7 +76,7 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
     pending = {}
     for index, request in enumerate(requests):
         action = (next(request.mask.actions()) if request.mask.bits.bit_count() == 1 else
-                  _proven_action(request) if endgame else None)
+                  _proven_action(request) if endgame and not configs[index].endgame_solver else None)
         if action is None:
             pending[index] = request
         else:
@@ -114,8 +114,9 @@ def _decide(requests, agent, configs, rngs, telemetry, *, encoded=True, endgame=
                                        double_buffer=double_buffer, wave_samples=wave_samples))
         for index, search, result in zip(pending, searches, results, strict=True):
             decisions[index] = Decision(result.action, result.probabilities, result.value, search.policy.value)
-            telemetry["simulations"] += search.config.simulations
-            telemetry["depth_sum"] += result.mean_depth * search.config.simulations
+            simulations = sum(result.visits)
+            telemetry["simulations"] += simulations
+            telemetry["depth_sum"] += result.mean_depth * simulations
             telemetry["max_depth"] = max(telemetry["max_depth"], result.max_depth)
     return [decisions[index] for index in range(len(requests))]
 
@@ -517,10 +518,9 @@ def _parse(argv):
     if args.resume and args.eval_opponent:
         parser.error("the resume checkpoint already contains the frozen evaluation opponent")
     try:
-        search = SearchConfig(args.deep_simulations, args.search_depth, candidates=args.candidates,
+        search = SearchConfig(args.deep_simulations, args.search_depth, **search_tuning(args),
                               gumbel_scale=args.gumbel_scale, q_norm=args.q_norm, turn_depth=args.turn_depth,
-                              c_visit=args.c_visit, c_scale=args.c_scale, plan_prior_weight=args.plan_prior_weight,
-                              auto_candidates=args.auto_candidates, determinization_pool=args.determinization_pool)
+                              c_visit=args.c_visit, plan_prior_weight=args.plan_prior_weight)
     except ValueError as error:
         parser.error(str(error))
     return parser, args, search
@@ -543,7 +543,7 @@ def _training_contract(args, catalog, signals=Signals()):
              "turn_depth", "c_visit", "c_scale", "q_norm")
     contract = {"catalog": sha256(repr(catalog).encode()).hexdigest(),
                 **{name: getattr(args, name) for name in names}}
-    for name in ("plan_prior_weight", "auto_candidates", "determinization_pool"):
+    for name in ("plan_prior_weight", "auto_candidates", "determinization_pool", "progressive_widening", "endgame_solver"):
         if value := getattr(args, name):
             contract[name] = value
     if args.reference_weight != 0.5:

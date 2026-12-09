@@ -13,7 +13,7 @@ from engine import Action, ActorObservation, Catalog, LegalMask, Phase, Rules, W
 from engine.actions import MARKET_SLOTS, MAX_NOBLES, TAKE_SETS
 from engine.catalog import COLORS
 from engine.catalog_cli import add_catalog_args, load_catalog
-from search.cli import add_search_tuning_args
+from search.cli import add_search_tuning_args, search_tuning
 from engine.state import PlayerObservation, ReserveObservation
 
 # Splendor-Zero M1 observation and policy ABI.
@@ -205,7 +205,8 @@ def main(argv=None):
     if (args.opponent == "neural") != (args.opponent_checkpoint is not None):
         parser.error("--opponent neural requires --opponent-checkpoint, and L1/L2 do not use checkpoints")
     if args.simulations == 0 and (args.plan_prior_weight or args.auto_candidates
-                                  or args.candidates is not None or args.determinization_pool or args.c_scale != 1.0):
+                                  or args.candidates is not None or args.determinization_pool or args.c_scale != 1.0
+                                  or args.progressive_widening or args.endgame_solver):
         parser.error("search tuning requires positive --simulations")
     args.standard_counts = True
     catalog, _ = load_catalog(args, parser)
@@ -219,8 +220,7 @@ def main(argv=None):
     try:
         engine, arena = _load_arena(args.splendor_zero)
         config = SearchConfig(max(1, args.simulations), plan_prior_weight=args.plan_prior_weight,
-                              candidates=args.candidates, auto_candidates=args.auto_candidates, c_scale=args.c_scale,
-                              determinization_pool=args.determinization_pool)
+                              **search_tuning(args))
         agent = NeuralAgent.from_checkpoint(args.checkpoint, device=args.device)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
@@ -248,8 +248,7 @@ def main(argv=None):
     result.update(rules="splendor-zero-v1", opponent=args.opponent, simulations=args.simulations,
                   opponent_simulations=opponent.sims, plan_prior_weight=args.plan_prior_weight,
                   rng_seed=args.rng_seed, limit=args.limit,
-                  search_tuning={key: getattr(args, key) for key in
-                                 ("candidates", "auto_candidates", "c_scale", "determinization_pool")})
+                  search_tuning=search_tuning(args))
     payload = json.dumps(result, indent=2, allow_nan=False) + "\n"
     if args.output is None:
         print(payload, end="")
